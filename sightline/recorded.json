@@ -1,0 +1,7 @@
+{
+  "_note": "Claude's drafts, recorded from a live run and replayed offline. Code checks each one before it is offered.",
+  "desc:/security": "Tallyworks is SOC 2 Type II certified, encrypts data in transit and at rest, and hosts it in the EU.",
+  "desc:/blog/tag/*": "Posts about {tag} from the Tallyworks blog: guides on writing invoices, getting paid on time and running a small agency.",
+  "alt:/templates/invoice": "Blank invoice template with line items, tax, totals and payment terms",
+  "brief:/integrations/xero": "Explain what syncs: invoices, payments and clients. Show how to connect Xero from Settings in Tallyworks. Show how a payment recorded in Tallyworks marks the Xero invoice as paid. Mention that the sync runs every 5 minutes and handles multi-currency. Close with three questions customers ask about the Xero sync, answered from the help center."
+}
