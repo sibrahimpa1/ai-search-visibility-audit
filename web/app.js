@@ -297,6 +297,84 @@
       '<div class="card pad" style="margin-top:14px"><h3>Workflow guardrails</h3><table class="t"><tbody>' + E.guards.map(function (g) { return row(g.held, esc(g.guard)); }).join("") + "</tbody></table></div></div></div>";
   }
 
+  /* ---------- the service: a month of monitoring (sightline/service.py demo_run) ---------- */
+  function vMonitor() {
+    var V = D.svc, U = V.users, weeks = Object.keys(V.share), last = weeks[weeks.length - 1], first = weeks[0];
+    var tot = function (w) { return ENG.reduce(function (a, e) { return a + (V.share[w][e] || 0); }, 0); };
+    var n = D.questions.length, all = n * ENG.length, crawls = V.crawls, lastC = crawls[crawls.length - 1], al = V.alerts[0];
+    var who = function (u) { return U[u] ? U[u].name : (u || "scheduler"); };
+    var qText = function (id) { return D.questions.filter(function (q) { return q.id === id; })[0].text; };
+    var h = "<h1>Monitoring</h1><p class=\"lede\">The month after the audit, as the service ran it. Fixes shipped on 3 December after their approvals; a crawl every Monday checks they still hold and catches anything that breaks; the buyer questions go to every assistant again each week, and code reads the answers.</p>";
+    h += '<div class="kpis">' + [
+      [Math.round(100 * tot(first) / all) + "% → " + Math.round(100 * tot(last) / all) + "%", "answers citing a correct page, " + first + " to " + last],
+      [crawls[0].health + " → " + lastC.health, "site health, baseline to last crawl"],
+      [V.shipped.filter(function (s) { return s.status === "holding"; }).length + " of " + V.shipped.length, "shipped fixes still holding"],
+      [al ? "3 h 30 min" : "none", "drift alert, raised to closed"],
+      [Object.keys(V.tickets).length, "tickets left for people"]
+    ].map(function (k) { return '<div class="card kpi"><b>' + esc(k[0]) + "</b><span>" + esc(k[1]) + "</span></div>"; }).join("") + "</div>";
+    // share table: engine x week
+    h += '<div class="grid2 wide"><div class="card pad"><h3>Answers citing a correct page, by assistant and week</h3><table class="t share"><thead><tr><th></th>' + weeks.map(function (w) { return '<th class="c">' + esc(w) + "</th>"; }).join("") + "</tr></thead><tbody>" +
+      ENG.map(function (e) {
+        return "<tr><td><b>" + esc(D.engines[e].name) + "</b></td>" + weeks.map(function (w, i) {
+          var v = V.share[w][e], up = i > 0 && v > V.share[weeks[i - 1]][e];
+          return '<td class="c"><span class="cell" style="--f:' + (v / n).toFixed(2) + '">' + v + "/" + n + "</span>" + (up ? '<em class="up">+' + (v - V.share[weeks[i - 1]][e]) + "</em>" : "") + "</td>";
+        }).join("") + "</tr>";
+      }).join("") + '<tr class="sum"><td>All assistants</td>' + weeks.map(function (w) { return '<td class="c"><b>' + Math.round(100 * tot(w) / all) + "%</b></td>"; }).join("") + "</tr></tbody></table>" +
+      '<p class="small muted" style="margin:10px 0 0">Fixes shipped on Thu 3 Dec. Nothing moved on 7 Dec: assistants had not re-read the site. ChatGPT, Perplexity and Claude picked the changes up within a week, Google AI Overviews within two. The comparison page and the expenses page are still tickets, so those two questions stay lost.</p></div>';
+    // health by crawl
+    h += '<div class="card pad"><h3>Every crawl</h3><table class="t"><tbody>' + crawls.map(function (c) {
+      var bad = c.new.length > 0;
+      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small">' +
+        (bad ? '<span class="fail">' + c.new.filter(function (f) { return f.severity === "high"; }).map(function (f) { return esc(f.rule) + " " + esc(f.path); }).join(", ") + "</span>" : c.gone.length ? '<span class="ok">' + c.gone.length + " cleared</span>" : '<span class="muted">no change</span>') + "</td></tr>";
+    }).join("") + "</tbody></table></div></div>";
+    // drift alert story
+    if (al) {
+      var ver = V.versions.filter(function (v) { return v.why.indexOf("plugin") >= 0; })[0];
+      h += '<div class="card pad alert" style="margin-top:16px"><h3>Drift caught before assistants saw it</h3><div class="steps">' + [
+        [ver.at, "A plugin update changed the site", esc(al.change) + ". Nobody on the team touched the page."],
+        [al.raised_at, "The Monday crawl raised the alert", '<span class="sev high">high</span> <span class="mono">' + esc(al.finding.rule) + " " + esc(al.finding.path) + "</span>: " + esc(al.finding.evidence) + ". Sent to " + esc(V.settings.alert_channel === "#tallyworks-seo" ? "#seo-alerts" : V.settings.alert_channel) + " with the answers at risk: " + al.at_risk.map(function (x) { var p = x.split(":"); return esc(D.engines[p[1]].name) + " on “" + esc(qText(p[0])) + "”"; }).join(" and ") + "."],
+        [al.resolved_at, "Owen restored it; a re-crawl closed the alert", "Crawl " + esc(al.resolved_by_crawl) + " no longer saw the noindex. The alert closed itself; nobody had to remember to check."],
+        ["21 Dec", "The answers never dropped", "Claude re-read /security a week later and still cites it. Without the alert, the page would have been out of the answers from about 17 Dec."]
+      ].map(function (s, i) { return '<div class="step"><span class="dot' + (i === 1 ? " red" : i === 3 ? " green" : "") + '"></span><div class="mono small muted">' + esc(s[0]) + "</div><b>" + s[1] + '</b><div class="small">' + s[2] + "</div></div>"; }).join("") + "</div></div>";
+    }
+    // shipped + answers that came back
+    var back = [];
+    V.polls.forEach(function (p) { p.changed.forEach(function (c) { if (c.to === "cited") back.push({w: p.week, e: p.engine, q: c.q, from: c.from}); }); });
+    h += '<div class="grid2 wide" style="margin-top:16px"><div class="card pad"><h3>Shipped and verified</h3><table class="t"><thead><tr><th>Fix</th><th>Shipped</th><th class="r">WordPress calls</th><th>Verified</th></tr></thead><tbody>' + V.shipped.map(function (s) {
+      return '<tr><td><a class="mono" href="#fixes/' + s.id + '">' + s.id + '</a><div class="small muted">' + esc(s.title) + '</div></td><td class="nw small">' + esc(s.at.replace("Thu 3 Dec ", "")) + "<div class=\"muted\">" + esc(who(s.by)) + '</div></td><td class="r mono">' + s.calls + '</td><td class="small nw"><span class="ok">' + esc(s.status) + '</span><div class="muted">' + esc(s.verified_by) + ", " + esc(s.resolves.length) + " finding" + (s.resolves.length === 1 ? "" : "s") + " gone</div></td></tr>";
+    }).join("") + "</tbody></table></div>" +
+      '<div class="card pad"><h3>Answers that came back</h3><table class="t"><tbody>' + back.map(function (b) {
+        return '<tr><td class="mono nw small">' + esc(b.w) + "</td><td><b>" + esc(D.engines[b.e].name) + "</b><div class=\"small\">“" + esc(qText(b.q)) + '”</div></td><td class="small nw"><span class="muted">' + esc(STATUS[b.from] || b.from) + '</span> → <span class="ok">cited</span></td></tr>';
+      }).join("") + '</tbody></table><h3 style="margin-top:14px">Tickets still open</h3>' + Object.keys(V.tickets).map(function (t) { return '<div class="small"><a class="mono" href="#fixes/' + t + '">' + t + "</a> assigned to " + esc(D.people[V.tickets[t]] ? D.people[V.tickets[t]].name : V.tickets[t] === "writer" ? "the content writer" : V.tickets[t]) + "</div>"; }).join("") + "</div></div>";
+    $("#view").innerHTML = h;
+  }
+
+  function vAdmin() {
+    var V = D.svc, R = V.roles, U = V.users;
+    var refusals = V.audit.filter(function (e) { return e.action === "refused"; }).length;
+    var h = "<h1>Admin</h1><p class=\"lede\">Every crawl, answer poll, WordPress change and alert is a background job with an idempotency key. Failures retry with backoff; a job that can never succeed waits in the error queue for an admin. Every action, and every refusal, is in a hash-chained audit log.</p>";
+    h += '<div class="kpis">' + [[V.counts.done || 0, "jobs done"], [V.notable.length, "recovered after a failure"], [refusals, "refused by role"], [V.integrations.length, "integrations, all mocked here"], [V.verify.ok ? "intact" : "broken", "audit chain"]].map(function (k, i) {
+      return '<div class="card kpi"><b' + (i === 4 ? ' class="' + (V.verify.ok ? "ok" : "fail") + '"' : "") + ">" + esc(k[0]) + "</b><span>" + esc(k[1]) + "</span></div>";
+    }).join("") + "</div>";
+    h += '<div class="grid2"><div class="card pad"><h3>Jobs</h3><table class="t"><thead><tr><th>Kind</th><th class="r">Done</th><th class="r">Retried</th></tr></thead><tbody>' + V.kinds.map(function (k) {
+      return '<tr><td class="mono">' + esc(k.kind) + '</td><td class="r">' + k.done + '</td><td class="r">' + (k.retried || "·") + "</td></tr>";
+    }).join("") + '</tbody></table><h3 style="margin-top:16px">Failures</h3>' + V.notable.map(function (j) {
+      return '<div class="jr"><span class="mono">#' + j.id + " " + esc(j.kind) + " " + esc(j.what) + '</span> <span class="pill">done on attempt ' + j.attempts + '</span><div class="small muted">' + esc(j.at) + ": " + esc(j.error) + ". Retried after 5 minutes" + (j.kind === "fix.ship" ? " with the same idempotency keys, so no WordPress call was made twice." : ".") + "</div></div>";
+    }).join("") + '<h3 style="margin-top:16px">Settings</h3><table class="t"><tbody>' + Object.keys(V.settings).map(function (k) { return '<tr><td class="mono">' + k + '</td><td class="mono">' + esc(V.settings[k]) + "</td></tr>"; }).join("") + "</tbody></table></div>";
+    h += '<div><div class="card pad"><h3>Who may do what</h3><table class="t mx"><thead><tr><th>Permission</th>' + R.roles.map(function (r) { return '<th class="c">' + esc(r) + "</th>"; }).join("") + "</tr></thead><tbody>" + Object.keys(R.actions).map(function (p) {
+      return '<tr><td class="mono">' + esc(p) + "</td>" + R.actions[p].map(function (x) { return '<td class="c">' + (x ? '<span class="ok">●</span>' : '<span class="muted">·</span>') + "</td>"; }).join("") + "</tr>";
+    }).join("") + '</tbody></table><p class="small muted" style="margin:8px 0 0">On top of the roles, each fix names the approvals it needs: the SEO lead on every change, the web lead as well on anything that can de-index the site.</p></div>';
+    h += '<div class="card pad" style="margin-top:16px"><h3>Integrations</h3><table class="t"><tbody>' + V.integrations.map(function (a) {
+      return "<tr><td><b>" + esc(a.name) + '</b></td><td><span class="pill">' + a.mode + '</span></td><td class="r mono">' + a.calls + '</td><td class="small muted mono">' + esc(a.env.join(" ")) + "</td></tr>";
+    }).join("") + "</tbody></table></div></div></div>";
+    h += '<div class="card pad" style="margin-top:16px"><h3>Audit log, newest first</h3><div class="audit">' + V.audit.slice(0, 16).map(function (e) {
+      var d = e.detail || {}, extra = d.why || d.error || d.reason || (d.to !== undefined ? (typeof d.to === "string" ? d.to : JSON.stringify(d.to)) : "") || (d.job ? "job " + d.job : "") || (d.calls ? d.calls + " WordPress calls" : "") || (d.crawl ? "by " + d.crawl : "");
+      return '<div class="arow"><span class="mono muted">' + esc(e.at) + '</span><span class="act' + (e.action === "refused" ? " fail" : "") + '">' + esc(e.action) + "</span><span>" + esc(U[e.actor] ? U[e.actor].name : e.actor) + (e.target ? ' <span class="muted">' + esc(e.target) + "</span>" : "") + (extra ? '<div class="small muted">' + esc(String(extra).slice(0, 110)) + "</div>" : "") + '</span><span class="mono muted">' + esc(e.hash) + "</span></div>";
+    }).join("") + "</div></div>";
+    h += '<div class="card pad" style="margin-top:16px"><h3>Structured logs</h3><pre class="mono logs">' + V.logs.slice(-14).map(function (l) { return esc(JSON.stringify(l)); }).join("\n") + "</pre></div>";
+    $("#view").innerHTML = h;
+  }
+
   /* ---------- router ---------- */
   function route() {
     var h = decodeURIComponent(location.hash.slice(1)) || "answers", focus = null;
@@ -306,7 +384,7 @@
     else S.view = h;
     document.querySelectorAll("#rail a").forEach(function (a) { a.classList.toggle("on", a.dataset.v === S.view); });
     top();
-    ({answers: vAnswers, site: vSite, causes: vCauses, fixes: function () { vFixes(focus); }, files: vFiles, rules: vRules, evals: vEvals}[S.view] || vAnswers)();
+    ({answers: vAnswers, site: vSite, causes: vCauses, fixes: function () { vFixes(focus); }, files: vFiles, rules: vRules, evals: vEvals, monitor: vMonitor, admin: vAdmin}[S.view] || vAnswers)();
     if (!focus) window.scrollTo(0, 0);
   }
   function rerender() { var y = window.scrollY; route(); window.scrollTo(0, y); }

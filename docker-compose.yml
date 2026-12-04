@@ -1,0 +1,8 @@
+services:
+  sightline:
+    build: .
+    ports: ["8009:8000"]
+    env_file: [.env]
+    environment:
+      SIGHTLINE_DB: /app/var/service.db
+    volumes: ["./var:/app/var"]

@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: "20"
       - run: pip install -r requirements.txt
-      - name: Tests (crawler, checks, answer analysis, fix proofs, approvals, score parity)
+      - name: Tests (crawler, checks, answers, fix proofs, approvals, service, API, score parity)
         run: python -m pytest -q
       - name: Evals against planted faults
         run: python -m sightline eval > /dev/null

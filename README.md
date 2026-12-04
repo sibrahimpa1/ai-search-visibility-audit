@@ -1,4 +1,4 @@
-# Sightline: an SEO and AI search visibility audit that proves its fixes
+# Sightline: SEO and AI search visibility monitoring that proves its fixes and catches drift
 
 Sightline crawls a site the way a search engine and an AI assistant's crawler do, finds what keeps it out of search results and out of AI answers, and groups the findings into root causes, so one theme fault is one item, not fifty rows. It asks the questions buyers ask to ChatGPT search, Perplexity, Google AI Overviews and Claude, reads every answer, and traces each miss or wrong price back to a cause on the site. Every fix is applied to a copy of the site and re-crawled before anyone sees it, so "resolves" is measured, not promised. Claude drafts the words (meta descriptions, alt text, content briefs); code checks each draft against the site's own facts. The SEO lead approves every change, the web lead also approves anything that can de-index the site, and approved fixes ship to WordPress once.
 
@@ -8,7 +8,8 @@ The demo audits a made-up invoicing tool for small agencies, Tallyworks, with co
 - see which assistant names the brand, cites the site and gets the price right, and click any answer for the reasons and the fixes;
 - open any URL in the site x-ray: its search snippet, which bots may read it, its HTML, structured data and findings;
 - review the change set: before and after, the re-crawl proof, Claude's draft and its checks, the WordPress calls;
-- approve, reject with a reason, assign tickets and ship, and watch the health score and the expected answers move.
+- approve, reject with a reason, assign tickets and ship, and watch the health score and the expected answers move;
+- open **Monitoring** for the month after the audit: answer share per assistant and week, every crawl, the fixes verified, and a drift alert that caught a plugin update de-indexing a page; and **Admin** for jobs, roles, integrations, the audit log and structured logs.
 
 ![What AI assistants say: Google AI Overviews quotes the old 2023 prices, and why](docs/screenshots/answers.png)
 
@@ -31,9 +32,36 @@ python -m sightline eval                        # planted faults found, controls
 python -m sightline crawl https://example.com 50  # crawl a real site and print its root causes
 python -m sightline site                        # rebuild the live demo
 pip install -r requirements.txt && python -m pytest -q
+docker compose up --build                       # the service and its API
 ```
 
 Python 3.9+ with the standard library. The tests also use Node.js, to check that the health score in the page matches Python's. No API key is needed: Claude's drafts are recorded in `sightline/recorded.json`. With `SIGHTLINE_LIVE=1` and `ANTHROPIC_API_KEY`, `sightline/live.py` asks Claude for each draft from the page's own text, and the same checks apply. For real use, the recorded AI answers are replaced by answers collected from each assistant, and shipping uses a WordPress application password (see `.env.example`).
+
+## The service
+
+The audit is one moment. The service keeps watching (`sightline/service.py`, FastAPI in `sightline/api.py`, SQLite through `sightline/platform`):
+
+- **Weekly crawl.** A job crawls the site every Monday and compares the findings with the last crawl by fingerprint (rule and page). A new high-severity finding on a page a buyer question depends on (noindex, a robots block, a redirect, a page that needs JavaScript) raises an alert in Slack the same morning, with the answers at risk. The alert closes itself when a later crawl no longer sees the problem.
+- **Weekly answers.** One job per assistant asks the buyer questions again. Code reads each answer as in the audit, and the result is kept per week, so the team sees when each assistant picks a fix up. A rate limit retries with backoff.
+- **Ship, then verify.** A fix ships only with the approvals it needs, through its own job, with idempotency keys on every WordPress call: a 502 retries and nothing is written twice. A fix whose page changed since the audit goes to the error queue instead of being retried. An hour later a crawl checks that every finding the fix was meant to clear is gone, and a fix that stops holding later raises an alert.
+- **Roles and audit.** SEO lead, web lead, client (read only) and admin. Every action and every refusal is written to a hash-chained audit log. Jobs, errors (retry or drop), settings and structured JSON logs are in the admin view and the API.
+- **Adapters.** The crawler, WordPress, ChatGPT search, Perplexity, Google AI Overviews (through a SERP API), Claude and Slack are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
+
+The demo month (`demo_run`): the baseline on Thu 3 Dec, approvals (the client is refused, and a robots change cannot ship before the web lead signs it), everything shipped at 15:00 and verified at 16:00. On Mon 7 Dec nothing has moved: the assistants have not re-read the site. On Thu 10 Dec at night a plugin update sets noindex on `/security`; Monday's 06:00 crawl raises the alert, the web lead restores the page and a re-crawl closes it at 09:30, a week before an assistant would have read the broken page. ChatGPT, Perplexity and Claude cite the fixed pages from 14 Dec, Google AI Overviews from 21 Dec.
+
+```bash
+docker compose up --build                     # the API on http://localhost:8009, data in ./var
+curl -H "X-User: maya" localhost:8009/api/share
+```
+
+| Endpoint | Who |
+|---|---|
+| `GET /api/fixes`, `/api/answers`, `/api/share`, `/api/crawls`, `/api/alerts`, `/api/shipped` | everyone |
+| `POST /api/fixes/{id}/approve`, `/api/fixes/{id}/ship`, `/api/fixes/{id}/reject` | SEO lead, web lead (each fix names its approvals) |
+| `POST /api/tickets/{id}/assign` | SEO lead |
+| `POST /api/crawls`, `/api/answers/poll` | SEO lead, web lead, admin |
+| `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}` | admin |
+| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/health` | everyone (health needs no user) |
 
 ## How it works
 
@@ -46,6 +74,8 @@ Python 3.9+ with the standard library. The tests also use Node.js, to check that
 | Review | `sightline/review.py` | Approvals by role, reject, assign, ship once to WordPress |
 | Demo site | `sightline/site.py` | Tallyworks, with planted faults and clean control pages |
 | Evals | `sightline/evals.py` | Planted faults found, no false positives on controls, answer and draft cases, guardrails |
+| Service | `sightline/service.py` | Weekly crawls and answer polls, shipping jobs, verification, drift alerts, roles and audit |
+| API | `sightline/api.py` | The REST API over the service |
 | Score | `web/score.js` | The page's health score; `tests/test_parity.py` requires the same result as Python |
 
 ## Design choices

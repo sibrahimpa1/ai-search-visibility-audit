@@ -23,6 +23,40 @@ def tidy(x):
     return x
 
 
+def svc_payload():
+    """The month run on the service (sightline/service.py demo_run), for the Monitoring and Admin pages."""
+    from .platform import logs
+    from .service import ENGINE_ADAPTER, USERS as SUSERS, demo_run, fmt
+    logs.RECENT.clear()
+    svc = demo_run()
+    jobs = sorted(svc.jobs.list(limit=500), key=lambda j: j["id"])
+    errs = {}
+    for l in logs.RECENT:
+        if l.get("msg") == "job failed" and l.get("job") not in errs:
+            errs[l["job"]] = l.get("error")
+    kinds = {}
+    for j in jobs:
+        k = kinds.setdefault(j["kind"], {"kind": j["kind"], "done": 0, "retried": 0})
+        k["done"] += j["status"] == "done"
+        k["retried"] += j["attempts"] > 1
+    notable = [{"id": j["id"], "kind": j["kind"], "what": j["payload"].get("fix") or j["payload"].get("engine"), "attempts": j["attempts"],
+                "status": j["status"], "error": errs[j["id"]], "at": fmt(j["created_at"])} for j in jobs if j["id"] in errs]
+    polls = [{"engine": r["engine"], "week": r["week"], "at": r["at"], "cited": r["cited"], "changed": r["changed"]} for r in svc.s.list("poll")]
+    crawls = [{k: v for k, v in c.items() if k not in ("fingerprints", "ts")} for c in svc.s.list("crawl")]
+    for c in crawls:
+        c["new"] = [{"rule": f["rule"], "path": f["path"], "severity": f["severity"], "evidence": f["evidence"]} for f in c["new"]]
+    shipped = [dict({k: v for k, v in x.items() if k not in ("ts", "_status", "_version")}, status=x["_status"]) for x in sorted(svc.s.list("shipped"), key=lambda x: (x["ts"], x["id"]))]
+    audit_rows = [{"at": fmt(e["at"]), "actor": e["actor"], "action": e["action"], "target": e.get("target"), "detail": e.get("detail"), "hash": e["hash"][:10]}
+                  for e in svc.audit.entries(limit=500)]
+    return {"users": SUSERS, "share": svc.share(), "polls": polls, "crawls": crawls, "alerts": [dict({k: v for k, v in a.items() if not k.startswith("_")}, status=a["_status"]) for a in svc.s.list("alert")], "shipped": shipped,
+            "versions": [{"at": fmt(t), "why": w} for t, _, w in svc.site_versions[1:]], "tickets": {f["id"]: svc.board.state[f["id"]]["assignee"]
+                                                                                                for f in svc.base["fixes"] if f["ticket"]},
+            "engine_names": ENGINE_ADAPTER, "counts": svc.jobs.counts(), "kinds": list(kinds.values()), "notable": notable,
+            "roles": svc.roles.matrix(), "integrations": svc.integrations(), "audit": audit_rows, "verify": svc.audit.verify(),
+            "settings": {k: svc.s.setting(k) for k in ("crawl_weekday", "crawl_hour", "poll_hour", "verify_after_min", "alert_channel")},
+            "logs": [{k: v for k, v in l.items() if k != "ts"} for l in list(logs.RECENT)]}
+
+
 def payload():
     res = audit.run()
     pages = {}
@@ -45,7 +79,7 @@ def payload():
         "questions": A.QUESTIONS, "engines": {k: {"name": v[0], "bot": v[1]} for k, v in A.ENGINES.items()}, "cells": res["cells"],
         "expected_all": audit.expected_cells(res["cells"], every), "fixes": fixes, "people": R.PEOPLE,
         "health": res["health"], "visibility": res["visibility"], "after": {"health": res["after"]["health"], "llms_txt": res["after"]["llms_txt"]},
-        "evals": evals.run(),
+        "evals": evals.run(), "svc": svc_payload(),
     }
 
 
