@@ -166,6 +166,7 @@ kbd{font:600 11px var(--mono);border:1px solid var(--line);border-bottom-width:2
 .grid2.wide{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr)}
 .small{font-size:12.5px}.nw{white-space:nowrap}.r{text-align:right}.c{text-align:center}
 table.t th.c,table.t td.c{text-align:center}table.t th.r,table.t td.r{text-align:right}
+.share td{vertical-align:middle}
 .share .cell{display:inline-block;min-width:44px;padding:4px 6px;border-radius:6px;font:700 12.5px var(--mono);background:color-mix(in srgb,var(--hi) calc(var(--f)*100%),var(--panel2));border:1px solid var(--line)}
 .share em.up{display:block;font:700 10.5px var(--mono);font-style:normal;color:var(--cite)}
 .share tr.sum td{border-top:2px solid var(--line);font-weight:700}
@@ -547,7 +548,7 @@ if (typeof module !== "undefined") module.exports = {healthScore: healthScore, c
     // health by crawl
     h += '<div class="card pad"><h3>Every crawl</h3><table class="t"><tbody>' + crawls.map(function (c) {
       var bad = c.new.length > 0;
-      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small">' +
+      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small nw">' +
         (bad ? '<span class="fail">' + c.new.filter(function (f) { return f.severity === "high"; }).map(function (f) { return esc(f.rule) + " " + esc(f.path); }).join(", ") + "</span>" : c.gone.length ? '<span class="ok">' + c.gone.length + " cleared</span>" : '<span class="muted">no change</span>') + "</td></tr>";
     }).join("") + "</tbody></table></div></div>";
     // drift alert story

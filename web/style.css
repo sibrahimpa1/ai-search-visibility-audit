@@ -159,6 +159,7 @@ kbd{font:600 11px var(--mono);border:1px solid var(--line);border-bottom-width:2
 .grid2.wide{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr)}
 .small{font-size:12.5px}.nw{white-space:nowrap}.r{text-align:right}.c{text-align:center}
 table.t th.c,table.t td.c{text-align:center}table.t th.r,table.t td.r{text-align:right}
+.share td{vertical-align:middle}
 .share .cell{display:inline-block;min-width:44px;padding:4px 6px;border-radius:6px;font:700 12.5px var(--mono);background:color-mix(in srgb,var(--hi) calc(var(--f)*100%),var(--panel2));border:1px solid var(--line)}
 .share em.up{display:block;font:700 10.5px var(--mono);font-style:normal;color:var(--cite)}
 .share tr.sum td{border-top:2px solid var(--line);font-weight:700}

@@ -324,7 +324,7 @@
     // health by crawl
     h += '<div class="card pad"><h3>Every crawl</h3><table class="t"><tbody>' + crawls.map(function (c) {
       var bad = c.new.length > 0;
-      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small">' +
+      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small nw">' +
         (bad ? '<span class="fail">' + c.new.filter(function (f) { return f.severity === "high"; }).map(function (f) { return esc(f.rule) + " " + esc(f.path); }).join(", ") + "</span>" : c.gone.length ? '<span class="ok">' + c.gone.length + " cleared</span>" : '<span class="muted">no change</span>') + "</td></tr>";
     }).join("") + "</tbody></table></div></div>";
     // drift alert story
