@@ -69,15 +69,15 @@ def iso(ts):
     return time.strftime("%Y-%m-%d", time.gmtime(ts))
 
 
-def _monday_after(ts):
-    """Noon on the first Monday at or after ts: when the answers of that week are in."""
-    noon = int(ts // 86400) * 86400 + 12 * 3600
-    while noon < ts or time.gmtime(noon).tm_wday != 0:
-        noon += 86400
-    return float(noon)
-
-
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _slot(ts, weekday, hour):
+    """The first moment at or after ts that falls on this weekday and hour."""
+    t = int(ts // 86400) * 86400 + hour * 3600
+    while t < ts or WEEKDAYS[time.gmtime(t).tm_wday] != weekday:
+        t += 86400
+    return float(t)
 
 
 def csv_safe(x):
@@ -223,9 +223,16 @@ class Service:
                 return {"id": waiting["id"], "status": waiting["status"], "duplicate": True}
         key = f"crawl:{reason}:{iso(now)}" if reason in ("weekly", "baseline") else f"crawl:{reason}:{int(now)}"
         r = self.jobs.enqueue("crawl.run", {"reason": reason, "by": user}, key=key)
+        self._again(r, user)
         if not r["duplicate"]:
             self.audit.record(user or "scheduler", "crawl.queued", key, {"reason": reason}, USERS.get(user, {}).get("role"))
         return r
+
+    def _again(self, r, user):
+        """A person asking again for work that failed for good gets a new try. The schedule does not."""
+        if user is not None and r["duplicate"] and r["status"] == "dead":
+            self.jobs.retry(r["id"], user)
+            r["status"] = "queued"
 
     def _crawl(self, p):
         now = self.s.clock()
@@ -281,7 +288,10 @@ class Service:
         if user is not None:
             self._require(user, "crawl.run")
         d = day(self.s.clock())
-        return [self.jobs.enqueue("answers.poll", {"engine": e, "week": d, "iso": iso(self.s.clock())}, key=f"poll:{e}:{iso(self.s.clock())}")["id"] for e in (engines or A.ENGINES)]
+        rs = [self.jobs.enqueue("answers.poll", {"engine": e, "week": d, "iso": iso(self.s.clock())}, key=f"poll:{e}:{iso(self.s.clock())}") for e in (engines or A.ENGINES)]
+        for r in rs:
+            self._again(r, user)
+        return [r["id"] for r in rs]
 
     def last_cells(self):
         latest = {}
@@ -318,7 +328,10 @@ class Service:
         self.s.put("poll", rid, rec, status="done")
         log.info("answers polled", extra={"ctx": {"engine": eng, "week": p["week"], "cited": rec["cited"]}})
         for x in self.experiments() if self.s.total("experiment") else []:
-            if x["result"]["verdict"] not in ("running", "stopped"):
+            if x["result"]["verdict"] not in ("running", "stopped", "not shipped"):
+                rec = self.s.get("experiment", x["id"])
+                if rec["_status"] == "running":
+                    self.s.put("experiment", x["id"], {k: v for k, v in rec.items() if not k.startswith("_")}, status="decided")
                 self.notify(f"{x['id']} is decided: {x['result']['verdict']}", f"decided:{x['id']}")
         return {"engine": eng, "cited": rec["cited"], "changed": len(rec["changed"])}
 
@@ -408,7 +421,7 @@ class Service:
         if fid not in R.BY_ID:
             raise KeyError(fid)
         rec = self.s.get("fact", fid)
-        return ({k: v for k, v in rec.items() if not k.startswith("_")}, rec["_version"]) if rec else ({"id": fid, "value": R.BY_ID[fid]["value"], "was": R.BY_ID[fid]["was"], "proposed": None}, None)
+        return ({k: v for k, v in rec.items() if not k.startswith("_")}, rec["_version"]) if rec else ({"id": fid, "value": R.BY_ID[fid]["value"], "was": R.BY_ID[fid]["was"], "proposed": None}, 0)
 
     def propose_fact(self, user, fid, value):
         """Step one of a change. Returns what would become out of date if it is confirmed."""
@@ -417,6 +430,8 @@ class Service:
         R.check(fid, value)
         if value == rec["value"]:
             raise ValueError("that is already the value")
+        if rec["proposed"] and rec["proposed"]["by"] != user:
+            raise ValueError(f"{USERS[rec['proposed']['by']]['name']} has already proposed a value; confirm or withdraw it first")
         rec["proposed"] = {"value": value, "by": user, "at": fmt(self.s.clock())}
         self.s.put("fact", fid, rec, expect_version=version)
         self.audit.record(user, "fact.proposed", fid, {"from": rec["value"], "to": value}, USERS[user]["role"])
@@ -452,11 +467,11 @@ class Service:
             raise ValueError("nothing on this page contradicts the registry")
         text = R.letter(url, wrong, values)
         if send:
-            if self.s.get("correction", url):
+            if (self.s.get("correction", url) or {}).get("_status") == "sent":
                 raise ValueError("a request to this publisher is already open")
             self.s.put("correction", url, {"url": url, "by": user, "at": fmt(self.s.clock()), "facts": [s["fact"] for s in wrong]}, status="sent")
             self.audit.record(user, "correction.sent", url, {"facts": len(wrong)}, USERS[user]["role"])
-        return {"url": url, "wrong": wrong, "text": text, "sent": bool(self.s.get("correction", url))}
+        return {"url": url, "wrong": wrong, "text": text, "sent": (self.s.get("correction", url) or {}).get("_status") == "sent"}
 
     # ---------------------------------------------------------------- plan
     def open_fixes(self):
@@ -480,11 +495,30 @@ class Service:
     # ---------------------------------------------------------------- experiments
     def experiments(self):
         weeks, site = self.weeks(), self.site_log()
-        return [dict({k: v for k, v in x.items() if not k.startswith("_")}, result=X.analyse(x, weeks, site, self.bases)) for x in self.s.list("experiment")]
+        return [dict({k: v for k, v in x.items() if not k.startswith("_")}, result=self._result(x, weeks, site)) for x in self.s.list("experiment")]
+
+    def _live(self, x):
+        """When the last of the experiment's changes went live; None while one is on its way, False if one failed for good."""
+        done = [self.s.get("shipped", f) for f in x["fixes"]]
+        if all(done):
+            return max(d["ts"] for d in done)
+        return None if all(d or self.jobs.pending("fix.ship", fix=f) for d, f in zip(done, x["fixes"])) else False
+
+    def _result(self, x, weeks, site):
+        """Measured from the moment the change went live. A change that never shipped has no result."""
+        live = self._live(x)
+        r = X.analyse(dict(x, started=live or x["started"]), weeks, site, self.bases)
+        if not live and not x["ended"]:
+            r.update(verdict="running" if live is None else "not shipped", effect=None, low=None, high=None, p=None)
+        return r
 
     def running(self):
-        """Experiments whose decision date has not come."""
-        return [x for x in self.s.list("experiment", status="running") if self.s.clock() < x["decide"]]
+        """Experiments that are still being measured, on time or waiting for a week an assistant missed."""
+        out = []
+        for x in self.s.list("experiment", status="running"):
+            if self._live(x) is not False and (self.s.clock() < x["decide"] or self._result(x, self.weeks(), self.site_log())["verdict"] == "running"):
+                out.append(x)
+        return out
 
     def locked(self):
         """Fixes that would disturb a running experiment: they touch an answer it treats."""
@@ -515,20 +549,25 @@ class Service:
                     raise ValueError(f"{f} has already shipped")
                 if not self.board.ready(f):
                     raise ValueError(f"{f} still needs its approvals")
+                if self.jobs.pending("fix.ship", fix=f):
+                    raise ValueError(f"{f} is already being shipped")
                 if f in self.locked():
                     raise ValueError(f"{f} touches answers that {self.locked()[f]} is measuring")
             d = self.design(fids)
             if d["problem"]:
                 raise ValueError(d["problem"])
+            for f in self.base["fixes"]:  # queued before the experiment, landing in the middle of it
+                if f["id"] not in fids and any(P.relevant(c["q"], c["engine"], self.bases[(c["q"], c["engine"])], PL.clears(f)) for c in d["treated"]) and self.jobs.pending("fix.ship", fix=f["id"]):
+                    raise ValueError(f"{f['id']} is being shipped and touches the same answers")
             now = self.s.clock()
             xid = f"E-{self.s.total('experiment') + 1}"
             rec = {"id": xid, "fixes": fids, "keys": d["keys"], "by": user, "started": now, "at": fmt(now), "ended": None,
-                   "decide": _monday_after(now + d["decide_days"] * 86400 - 7 * 86400), "detectable": d["detectable"],
+                   "decide": _slot(now + d["decide_days"] * 86400 - 7 * 86400, self.s.setting("crawl_weekday"), self.s.setting("poll_hour")), "detectable": d["detectable"],
                    "treated": [[c["q"], c["engine"]] for c in d["treated"]]}
             self.s.put("experiment", xid, rec, status="running")
-        self.audit.record(user, "experiment.started", xid, {"fixes": fids, "decide": iso(rec["decide"])}, USERS[user]["role"])
-        for f in fids:
-            self.ship(user, f)
+            self.audit.record(user, "experiment.started", xid, {"fixes": fids, "decide": iso(rec["decide"])}, USERS[user]["role"])
+            for f in fids:
+                self.ship(user, f)
         return rec
 
     def stop_experiment(self, user, xid):
@@ -536,7 +575,7 @@ class Service:
         x = self.s.get("experiment", xid)
         if x is None:
             raise KeyError(xid)
-        if x["_status"] != "running" or self.s.clock() >= x["decide"]:
+        if xid not in [y["id"] for y in self.running()]:
             raise ValueError("this experiment is over")
         self.s.put("experiment", xid, dict({k: v for k, v in x.items() if not k.startswith("_")}, ended=self.s.clock()), status="stopped", expect_version=x["_version"])
         self.audit.record(user, "experiment.stopped", xid, {}, USERS[user]["role"])
@@ -580,6 +619,10 @@ class Service:
 
     def ship(self, user, fid):
         self._require(user, "fix.ship")
+        with self.mutex:  # an experiment that starts at the same moment sees this ship, or locks it
+            return self._queue(user, fid)
+
+    def _queue(self, user, fid):
         if not self.board.ready(fid):
             st, fx = self.board.state[fid], self.fixes[fid]
             missing = [r for r in fx["approvals"] if r not in st["approved_by"]]
@@ -637,14 +680,17 @@ class Service:
         self.audit.record(user, "setting.changed", f"setting:{k}", {"from": old, "to": v}, USERS[user]["role"])
 
     def tick(self):
-        """The schedule. Called every few seconds by the worker; the date in each key makes it once a day."""
-        t = time.gmtime(self.s.clock())
-        if WEEKDAYS[t.tm_wday] != self.s.setting("crawl_weekday"):
-            return
-        if t.tm_hour >= self.s.setting("crawl_hour"):
-            self.run_crawl(None, "weekly")
-        if t.tm_hour >= self.s.setting("poll_hour"):
-            self.poll_answers(None)
+        """The schedule. Called every few seconds by the worker; the date in each key makes it once a day.
+        A week missed because the server was off is caught up as soon as it is back."""
+        now, weekday = self.s.clock(), self.s.setting("crawl_weekday")
+        today = WEEKDAYS[time.gmtime(now).tm_wday] == weekday
+        for like, hour, run in (("crawl:%ly:%", "crawl_hour", lambda: self.run_crawl(None, "weekly")), ("poll:%", "poll_hour", lambda: self.poll_answers(None))):
+            due = _slot(now, weekday, self.s.setting(hour))
+            due -= 7 * 86400 if due > now else 0
+            last = self.s.x("SELECT MAX(created_at) FROM jobs WHERE idempotency_key LIKE ? OR idempotency_key LIKE ?", (like, like.replace("%ly", "baseline"))).fetchone()[0]
+            missed = last is not None and not today and now - last >= 7 * 86400
+            if (last or 0) < due and (now - due < 86400 if today else missed):
+                run()
 
     def integrations(self):
         return [dict(a.status(), env=ENV[k]) for k, a in self.adapters.items()]

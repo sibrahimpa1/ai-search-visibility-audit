@@ -114,7 +114,7 @@ def payload():
         fixes.append(d)
     state = {fid: dict(st) for fid, st in svc.board.state.items()}
     for sh in svc.s.list("shipped"):
-        state[sh["id"]].update(at=sh["at"].split(" ", 1)[1].rsplit(" ", 1)[0], by=sh["by"], verified=sh["verified_by"], held=sh["_status"])
+        state[sh["id"]].update(at=sh["at"].split(" ", 1)[1].rsplit(" ", 1)[0], ts=sh["ts"], by=sh["by"], verified=sh["verified_by"], held=sh["_status"])
     crawls = [{"id": c["id"], "at": c["at"], "reason": c["reason"], "health": c["health"], "pages": c["pages"],
                "new": [f"{f['rule']}:{f['path']}" for f in c["new"]], "gone": c["gone"]} for c in sorted(svc.s.list("crawl"), key=lambda c: -c["ts"])]
     evidence = {f"{f['rule']}:{f['path']}": f["evidence"] for f in checks.run(crawl)}
@@ -128,7 +128,7 @@ def payload():
         "health": base["health"], "llms_txt": base["after"]["llms_txt"], "panel": engine_data(svc), "weeks": week_rows(svc), "site": site_rows(svc), "crawls": crawls,
         "experiments": [dict({k: x[k] for k in ("id", "fixes", "keys", "by", "started", "at", "ended", "decide", "detectable")}, at=x["at"].split(" ", 1)[1].rsplit(" ", 1)[0],
                              treated=[key(c) for c in x["treated"]]) for x in svc.s.list("experiment")],
-        "alerts": [{"rule": a["finding"]["rule"], "path": a["finding"]["path"], "raised": a["raised_at"], "resolved": a.get("resolved_at"), "change": a["change"],
+        "alerts": [{"rule": a["finding"]["rule"], "path": a["finding"]["path"], "raised": a["raised_at"], "ts": svc.s.get("crawl", a["crawl"])["ts"], "resolved": a.get("resolved_at"), "change": a["change"],
                     "at_risk": len(a["at_risk"])} for a in svc.s.list("alert")],
         "registry": R.REGISTRY, "statements": R.statements(crawl, svc.outside), "sources": {u: SRC.kind(u) for u in svc.outside},
         "features": SRC.FEATURES, "gaps": gaps(svc, date.fromisoformat(iso(now))), "evals": evals.run(), "ops": ops(svc),

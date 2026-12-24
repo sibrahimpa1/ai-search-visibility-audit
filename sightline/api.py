@@ -230,7 +230,7 @@ def make_app(svc, tokens=None, worker=None):
     @app.get("/api/answers.csv")
     def answers_csv(me: str = Me):
         read(me)
-        return Response(svc.answers_csv(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="answers.csv"'})
+        return Response("\ufeff" + svc.answers_csv(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="answers.csv"'})
 
     @app.get("/api/movement")
     def movement(since: Optional[str] = None, until: Optional[str] = None, me: str = Me):

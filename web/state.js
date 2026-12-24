@@ -4,7 +4,10 @@
 var WORK = (function () {
   "use strict";
   var D = window.SIGHT, G = ENGINE.make(D.panel), DAY = 86400, KEY = "sightline-3", CELLS = D.panel.cells;
-  var FX = {}, S, undo = [];
+  var FX, S, undo = [];
+  // names come from the address bar too, so "constructor" must be as unknown as any other word
+  FX = Object.create(null);
+  D.people = Object.assign(Object.create(null), D.people);
   D.fixes.forEach(function (f) { FX[f.id] = f; });
   function copy(x) { return JSON.parse(JSON.stringify(x)); }
   function fresh() {
@@ -25,7 +28,17 @@ var WORK = (function () {
   S = load();
 
   function change(fn) { var was = JSON.stringify(S), r = fn(); undo.push(was); if (undo.length > 30) undo.shift(); save(); return r; }
-  function back() { if (undo.length) { S = JSON.parse(undo.pop()); save(); return true; } return false; }
+  function set(fn) { fn(S); save(); } // who is looking, at which weeks, with how many hours: kept, and not something to undo
+  function back() {
+    if (!undo.length) return false;
+    var now = S;
+    S = JSON.parse(undo.pop());
+    ["as", "hours", "since", "until"].forEach(function (k) { S[k] = now[k]; });
+    save();
+    return true;
+  }
+  function sync() { if (S.scratch) return; S = load(); undo = []; } // another tab saved: carry on from there
+  function decode(x) { try { return decodeURIComponent(x); } catch (e) { return x; } }
   function reset(scratch) { var as = S.as; S = fresh(); S.as = as; if (scratch) S.scratch = true; undo = []; save(); }
 
   function weeks() { return D.weeks.concat(S.weeks); }
@@ -80,7 +93,7 @@ var WORK = (function () {
   function approve(id) { S.fix[id].approved_by[me().role] = S.as; note("approved", id); }
   function ship(id) {
     var s = S.fix[id];
-    s.shipped = true; s.at = label(isoOf(S.now)); s.by = S.as;
+    s.shipped = true; s.at = label(isoOf(S.now)); s.ts = S.now; s.by = S.as;
     push(drop(FX[id].clears));
     note("shipped", id);
   }
@@ -112,7 +125,7 @@ var WORK = (function () {
     var closing = [], done = 0;
     D.fixes.forEach(function (f) {
       var s = S.fix[f.id];
-      if (f.ticket && s.assignee && !s.shipped) { s.shipped = true; s.at = label(iso); closing = closing.concat(f.clears); done++; }
+      if (f.ticket && s.assignee && !s.shipped) { s.shipped = true; s.at = label(iso); s.ts = base; closing = closing.concat(f.clears); done++; }
     });
     Object.keys(S.corr).forEach(function (u) { if (S.corr[u].status === "sent") { S.corr[u].status = "corrected"; S.corr[u].seen = label(iso); events.push("correction published"); } });
     if (done) events.push(done + (done === 1 ? " ticket" : " tickets") + " done");
@@ -182,7 +195,7 @@ var WORK = (function () {
   }
   function wrongAt(url) { return statements().filter(function (s) { return s.where === url && s.value !== S.facts[s.fact]; }); }
 
-  return {D: D, G: G, FX: FX, CELLS: CELLS, S: function () { return S; }, change: change, back: back, reset: reset, weeks: weeks, last: last, week: week, index: index, site: site, open: open, findings: findings,
+  return {D: D, G: G, FX: FX, CELLS: CELLS, S: function () { return S; }, KEY: KEY, change: change, set: set, back: back, sync: sync, decode: decode, reset: reset, weeks: weeks, last: last, week: week, index: index, site: site, open: open, findings: findings,
     label: label, isoOf: isoOf, me: me, read: read, judge: judge, openFixes: openFixes, ready: ready, running: running, locked: locked, approve: approve, ship: ship, plan: plan, design: design, start: start,
     analyse: analyse, next: next, nextIso: nextIso, cited: cited, statements: statements, said: said, wrongAt: wrongAt, note: note, tick: tick};
 })();

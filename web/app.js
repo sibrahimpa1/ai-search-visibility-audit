@@ -2,7 +2,7 @@
 (function () {
   "use strict";
   var W = WORK, D = W.D, G = W.G, CELLS = W.CELLS, ENG = D.panel.engines, view = document.getElementById("view"), rail = document.getElementById("rail");
-  var Q = {}, REG = {}, UI = {real: false, sev: "all", kind: "all", eng: null, span: "all", find: "", list: "open"};
+  var Q = {}, REG = Object.create(null), UI = {real: false, sev: "all", kind: "all", eng: null, span: "all", find: "", list: "open"};
   D.questions.forEach(function (q) { Q[q.id] = q; });
   D.registry.forEach(function (f) { REG[f.id] = f; });
   var ROLE = {seo: "SEO lead", web: "Web lead", client: "Client", admin: "Admin"};
@@ -146,16 +146,13 @@
     if (a < 0 || a >= b) a = b - 1;
     return {a: a, b: b, from: all[a], to: all[b]};
   }
-  function dated(label) { // "3 Nov" to a day of the season the demo covers
-    var p = label.split(" "), m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].indexOf(p[1]);
-    return Date.UTC(m >= 8 ? 2026 : 2027, m, +p[0], 12) / 1000;
-  }
+  function noon(ts) { return Math.floor(ts / 86400) * 86400 + 43200; }
   function events() {
     var S = W.S(), out = [], by = {};
-    D.fixes.forEach(function (f) { var s = S.fix[f.id]; if (s.shipped && s.at) (by[s.at] = by[s.at] || []).push(f.id); });
-    Object.keys(by).forEach(function (d) { out.push({ts: dated(d), kind: "ship", text: plural(by[d].length, "fix", "fixes") + " shipped " + d}); });
-    D.alerts.forEach(function (a) { out.push({ts: dated(a.raised.split(" ").slice(1, 3).join(" ")), kind: "alert", text: D.rules[a.rule].title + " on " + a.path + ", closed the same day"}); });
-    S.exps.forEach(function (x) { out.push({ts: dated(x.at), kind: "exp", text: x.id + " started"}); });
+    D.fixes.forEach(function (f) { var s = S.fix[f.id]; if (s.shipped && s.ts) (by[noon(s.ts)] = by[noon(s.ts)] || []).push(f.id); });
+    Object.keys(by).forEach(function (d) { out.push({ts: +d, kind: "ship", text: plural(by[d].length, "fix", "fixes") + " shipped " + W.label(W.isoOf(+d))}); });
+    D.alerts.forEach(function (a) { out.push({ts: noon(a.ts), kind: "alert", text: D.rules[a.rule].title + " on " + a.path + ", closed the same day"}); });
+    S.exps.forEach(function (x) { out.push({ts: noon(x.started), kind: "exp", text: x.id + " started"}); });
     return out;
   }
   var GLYPH = {ship: "rocket", alert: "triangle-alert", exp: "flask-conical"};
@@ -319,7 +316,7 @@
       return "<li>" + tile(here ? "circle-x" : "hourglass", here ? "bad" : "warn") + '<div class="grow"><b>' + esc(x.title) + '</b><div class="sub">' + pageLink(x.path) + (here ? "" : ". " + eng(e) + " re-reads by " + W.label(W.isoOf(due)) + ".") + "</div></div>" +
         (fx ? '<a class="btn sm" href="#fixes/' + fx.id + '">' + (here ? (fx.ticket ? (s.assignee ? "With " + esc(s.assignee.split(" ")[0]) : "Ticket") : "Fix") : "Fixed") + "</a>" : "") + "</li>";
     }).join("");
-    var marks = D.fixes.filter(function (f) { return S.fix[f.id].shipped && G.relevant(c, f.clears).length; }).map(function (f) { return {ts: dated(S.fix[f.id].at), text: "Shipped: " + f.title}; });
+    var marks = D.fixes.filter(function (f) { return S.fix[f.id].shipped && G.relevant(c, f.clears).length; }).map(function (f) { return {ts: noon(S.fix[f.id].ts), text: "Shipped: " + f.title}; });
     return panel("Evidence", "answers", titled(esc(q.text)) + '<div class="row">' + '<span class="badge accent"><i class="dot" style="--c:' + COLOR[e] + '"></i>' + eng(e) + "</span>" + badge(W.label(r.to.iso)) + badge("Asked " + d.n + " times") + '</div><div class="row" style="gap:12px"><span class="big">' + pc(d.cited / d.n) + "%</span>" + (mv.real ? delta(mv.delta, " points") : "") + '<span class="muted small">likely ' + pc(ci[0]) + "% to " + pc(ci[1]) + "%</span></div><p>" + moved + "</p>" +
       chart({h: 150, weeks: all, on: [r.from.iso, r.to.iso], marks: marks, bandColor: COLOR[e], label: "Share of correct answers by week, now " + pc(d.cited / d.n) + "%", band: all.map(function (w) { return ENGINE.interval(w.cells[c][0], w.cells[c][1], phi); }), lines: [{name: "Correct", values: all.map(function (w) { return w.cells[c][0] / w.cells[c][1]; }), color: COLOR[e]}]}),
       (why ? '<section><h3>Why it is lost</h3><ul class="plain">' + why + "</ul></section>" : "") +
@@ -334,7 +331,7 @@
   function kindOf(u) { return ours(u) ? "Our site" : (D.sources[u] || [])[1] === "competitor" ? "Competitor" : "Independent"; }
   function kindBadge(u) { var k = kindOf(u); return badge(k, k === "Our site" ? "accent" : k === "Competitor" ? "warn" : ""); }
   function vSources(arg) {
-    var all = W.cited(W.last()), sel = arg ? decodeURIComponent(arg) : null, S = W.S();
+    var all = W.cited(W.last()), sel = arg ? W.decode(arg) : null, S = W.S();
     var on = all.filter(function (s) { return s.url === sel; })[0] || all.filter(function (s) { return !ours(s.url); })[0], total = CELLS.length * W.read(CELLS[0], W.last()).n, most = all.length ? all[0].runs : 1;
     var shown = all.filter(function (s) { return UI.kind === "all" || (UI.kind === "ours") === ours(s.url); });
     var body = shown.map(function (s) {
@@ -646,10 +643,10 @@
   var OLD = {causes: "issues", monitor: "crawls", admin: "jobs"};
   function route() {
     var h = location.hash.slice(1) || "overview", i = h.indexOf("/"), v = i < 0 ? h : h.slice(0, i), arg = i < 0 ? "" : h.slice(i + 1);
-    if (OLD[v]) { v = OLD[v]; history.replaceState(null, "", "#" + v); }
+    if (OLD.hasOwnProperty(v)) { v = OLD[v]; history.replaceState(null, "", "#" + v); }
     if (v === "page") return {nav: "site", html: function () { return vSite("/" + arg); }};
     var R = {overview: ["overview", vOverview], answers: ["answers", vAnswers], sources: ["answers", vSources], facts: ["answers", vFacts], site: ["site", vSite], issues: ["site", vIssues], files: ["site", vFiles], crawls: ["site", vCrawls], fixes: ["fixes", vFixes], experiments: ["experiments", vExperiments]};
-    if (R[v]) return {nav: R[v][0], html: function () { return R[v][1](arg); }};
+    if (R.hasOwnProperty(v)) return {nav: R[v][0], html: function () { return R[v][1](arg); }};
     if (SET_TABS.some(function (t) { return t[0] === v; })) return {nav: "settings", html: function () { return vSettings(v); }};
     return {nav: "", html: function () { return head("Not found") + '<section class="card">' + empty("No such page.", "search", '<a class="btn" href="#overview">Overview</a>') + "</section>"; }};
   }
@@ -681,6 +678,7 @@
     if (p && narrow()) { p.scrollTop = 0; p.focus({preventScroll: true}); }
     else if (top === "#page" && narrow()) window.scrollTo(0, 0);
   });
+  window.addEventListener("storage", function (e) { if (e.key === W.KEY || e.key === null) { W.sync(); render(); } });
   window.addEventListener("resize", function () { clearTimeout(render.t); render.t = setTimeout(function () { paint(); }, 120); });
 
   /* ---------- actions ---------- */
@@ -690,7 +688,7 @@
     var rows = [["question", "assistant", "runs", "cited", "wrong", "named", "not mentioned", "most frequent answer", "sources"]];
     CELLS.forEach(function (c) { var d = W.read(c, w), a = d.answers[0]; rows.push([Q[G.q[c]].text, eng(G.e[c]), d.n, d.cited, d.wrong, d.mentioned, d.absent, a.entry.text, a.entry.citations.join(" ")]); });
     var link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([rows.map(function (r) { return r.map(cell).join(","); }).join("\r\n") + "\r\n"], {type: "text/csv"}));
+    link.href = URL.createObjectURL(new Blob(["\ufeff" + rows.map(function (r) { return r.map(cell).join(","); }).join("\r\n") + "\r\n"], {type: "text/csv"}));
     link.download = "answers-" + w.iso + ".csv";
     link.click();
     setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
@@ -714,8 +712,10 @@
     kind: function (v) { UI.kind = v; render(); },
     week: function (iso) {
       var r = range(), i = W.index(iso), S = W.S();
-      if (i === r.b || i === r.a) { if (i === r.b && i > 1) { S.until = W.weeks()[i - 1].iso; if (r.a >= i - 1) S.since = W.weeks()[i - 2].iso; } }
-      else if (i < r.b) S.since = iso; else S.until = iso;
+      W.set(function () {
+        if (i === r.b || i === r.a) { if (i === r.b && i > 1) { S.until = W.weeks()[i - 1].iso; if (r.a >= i - 1) S.since = W.weeks()[i - 2].iso; } }
+        else if (i < r.b) S.since = iso; else S.until = iso;
+      });
       render();
     },
     next: function () { var r; W.change(function () { r = W.next(); }); render(); toast(W.label(r.iso, true) + (r.events.length ? ": " + r.events.join(", ") + "." : ": site crawled, assistants asked."), true); },
@@ -738,7 +738,7 @@
     DO[i < 0 ? d : d.slice(0, i)](i < 0 ? "" : d.slice(i + 1));
   });
   var ON = {
-    as: function (v) { W.S().as = v; W.change(function () {}); W.S().as = v; render(); },
+    as: function (v) { W.set(function (S) { S.as = v; }); render(); },
     real: function (v, el) { UI.real = el.checked; render(); },
     expfix: function (v) { go("experiments/new/" + v); },
     assign: function (v, el, id) { act(v ? "Assigned to " + v + "." : "Unassigned.", function () { W.S().fix[id].assignee = v || null; W.note(v ? "assigned" : "unassigned", id, v); }); }
@@ -746,11 +746,10 @@
   document.addEventListener("change", function (e) {
     var on = e.target.getAttribute("data-on");
     if (on) { on = on.split(":"); ON[on[0]](e.target.value, e.target, on[1]); }
-    if (e.target.id === "hours") { W.change(function () {}); }
   });
   document.addEventListener("input", function (e) {
     if (e.target.id !== "hours") return;
-    W.S().hours = +e.target.value;
+    W.set(function (S) { S.hours = +e.target.value; });
     var o = planOut();
     document.getElementById("hoursnow").textContent = e.target.value;
     e.target.style.setProperty("--v", (e.target.value - 1) / 0.39 + "%");

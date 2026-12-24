@@ -2,7 +2,7 @@
 // demo can carry on from what you ship. tests/test_parity.py runs both on the same inputs.
 var ENGINE = (function () {
   "use strict";
-  var LF = [0], DAY = 86400, MAX_BEFORE = 4, AFTER = 2, MIN_CONTROLS = 4, MAX_GROUPS = 16, FALSE_ALARMS = 0.10;
+  var LF = [0], DAY = 86400, MAX_BEFORE = 4, AFTER = 2, MIN_CONTROLS = 4, GRACE = 5, MAX_GROUPS = 16, FALSE_ALARMS = 0.10;
   function lnf(n) { while (LF.length <= n) LF.push(LF[LF.length - 1] + Math.log(LF.length)); return LF[n]; }
   function halfUp(x) { return Math.floor(x + 0.5); }
   function add(xs) { var t = 0; for (var i = 0; i < xs.length; i++) t += xs[i]; return t; }
@@ -249,8 +249,17 @@ var ENGINE = (function () {
         out.control.length < MIN_CONTROLS ? "Only " + out.control.length + " answers are left to compare with; " + MIN_CONTROLS + " are needed." : null;
       return out;
     }
-    function analyse(x, allWeeks, site) {
-      var weeks = allWeeks.filter(function (w) { return w.ts <= (x.ended || x.decide + DAY); }), phi = spreads(weeks, site), near = groupsFor(x.keys).near.filter(function (c) { return !has(x.treated, c); });
+    function analyse(x, weeks, site) {
+      if (x.ended) return upto(x, weeks.filter(function (w) { return w.ts <= x.ended; }), site);
+      var late = [], out;
+      weeks.forEach(function (w, i) { if (w.ts >= x.decide && late.length < GRACE) late.push(i); });
+      if (!late.length) return upto(x, weeks, site);
+      for (var i = 0; i < late.length; i++) { out = upto(x, weeks.slice(0, late[i] + 1), site); if (!out.waiting.length) return out; }
+      if (late.length === GRACE) out.verdict = "invalid";
+      return out;
+    }
+    function upto(x, weeks, site) {
+      var phi = spreads(weeks, site), near = groupsFor(x.keys).near.filter(function (c) { return !has(x.treated, c); });
       var rows = [], out = {cells: rows, excluded: [], waiting: [], effect: null, low: null, high: null, p: null, ways: 0, treated_change: null, control_change: null, drift: null};
       CELLS.forEach(function (c) {
         if (has(near, c)) return out.excluded.push({cell: c, why: NEAR});
@@ -284,7 +293,7 @@ var ENGINE = (function () {
         out.p = pw[0]; out.ways = pw[1]; out.drift = slope(t) - slope(k);
       }
       var over = weeks.length > 0 && weeks[weeks.length - 1].ts >= x.decide;
-      out.verdict = x.ended && !over ? "stopped" : !over || out.waiting.length ? "running" : out.p === null ? "invalid" :
+      out.verdict = x.ended ? "stopped" : !over || out.waiting.length ? "running" : out.p === null ? "invalid" :
         out.p <= 0.05 && (out.low > 0 || out.high < 0) ? (out.effect > 0 ? "worked" : "hurt") : "no effect";
       return out;
     }

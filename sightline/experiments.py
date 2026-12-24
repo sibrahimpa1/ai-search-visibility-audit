@@ -11,6 +11,7 @@ from . import panel as P, stats
 MAX_BEFORE = 4  # weeks
 AFTER = 2  # weeks an assistant must be measured after it has read the change
 MIN_CONTROLS = 4
+GRACE = 5  # weekly answers read from the decision date on, if an assistant missed one, before giving up
 DAY = 86400
 
 
@@ -48,9 +49,23 @@ def design(keys, weeks, site, bases, now):
 
 def analyse(exp, weeks, site, bases):
     """exp: {id, keys, treated, started, decide, ended}. weeks: [{ts, iso, cells: {(q, engine): (cited, runs)}}].
-    Weeks after the decision date are not read, so the verdict cannot change later."""
+    The verdict comes from the first week on or after the decision date in which every assistant has been
+    measured twice, whatever that week says. Later weeks are not read, so it cannot change."""
+    if exp.get("ended"):
+        return _upto(exp, [w for w in weeks if w["ts"] <= exp["ended"]], site, bases)
+    late = [i for i, w in enumerate(weeks) if w["ts"] >= exp["decide"]][:GRACE]
+    out = None
+    for i in late or [len(weeks) - 1]:
+        out = _upto(exp, weeks[:i + 1], site, bases)
+        if not out["waiting"]:
+            return out
+    if len(late) == GRACE:
+        out["verdict"] = "invalid"
+    return out
+
+
+def _upto(exp, weeks, site, bases):
     keys, start = set(exp["keys"]), exp["started"]
-    weeks = [w for w in weeks if w["ts"] <= (exp["ended"] if exp.get("ended") else exp["decide"] + DAY)]
     phi = P.spreads(weeks, P.signatures(site, weeks, bases))
     treated = {tuple(c) for c in exp["treated"]}
     near = {c for c in P.CELLS if c not in treated and P.relevant(*c, bases[c], keys)}
@@ -113,7 +128,7 @@ def analyse(exp, weeks, site, bases):
             return mean([a[0] / a[1] - b[0] / b[1] for a, b in xs]) if xs else 0.0
         out["drift"] = slope(t) - slope(k)  # how far apart the groups were already moving before the change
     over = bool(weeks) and weeks[-1]["ts"] >= exp["decide"]
-    if exp.get("ended") and not over:
+    if exp.get("ended"):
         out["verdict"] = "stopped"
     elif not over or waiting:
         out["verdict"] = "running"
