@@ -11,6 +11,12 @@ instead, for trying the API on your own machine. The server refuses to start wit
     POST /api/crawls {reason}                    queue a crawl now (it also runs weekly)
     POST /api/answers/poll                       ask every assistant the buyer questions again
     GET  /api/crawls, /api/answers, /api/share, /api/alerts, /api/shipped
+    GET  /api/movement?since=&until=             every answer between two weeks: real or noise
+    GET  /api/sources, /api/answers.csv
+    GET  /api/facts, POST /api/facts/{id}/propose|confirm|withdraw {value}
+    GET  /api/corrections?url=, POST /api/corrections {url}
+    GET  /api/plan?hours=                        the fixes that win the most in those hours
+    GET  /api/experiments, POST /api/experiments[/design] {fixes}, POST /api/experiments/{id}/stop
     GET  /api/jobs, /api/errors, /api/audit, /api/logs     not for the client
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/worker/run
     GET  /healthz (process is up), /readyz (database and worker), /api/health
@@ -22,11 +28,11 @@ import logging
 import os
 import threading
 import time
-from typing import Any
+from typing import Any, List, Optional
 
 try:
     from fastapi import Depends, FastAPI, HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, Response
     from pydantic import BaseModel, Field
 except ImportError:  # pragma: no cover
     FastAPI = None
@@ -127,6 +133,12 @@ if FastAPI:
     class Value(BaseModel):
         value: Any = None
 
+    class Url(BaseModel):
+        url: str = Field(max_length=500)
+
+    class Fixes(BaseModel):
+        fixes: List[str] = Field(min_length=1, max_length=20)
+
 
 def make_app(svc, tokens=None, worker=None):
     """tokens: a Tokens table. Without one, X-User is trusted: for tests and local use only."""
@@ -214,6 +226,66 @@ def make_app(svc, tokens=None, worker=None):
     def share(me: str = Me):
         read(me)
         return svc.share()
+
+    @app.get("/api/answers.csv")
+    def answers_csv(me: str = Me):
+        read(me)
+        return Response(svc.answers_csv(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": 'attachment; filename="answers.csv"'})
+
+    @app.get("/api/movement")
+    def movement(since: Optional[str] = None, until: Optional[str] = None, me: str = Me):
+        read(me)
+        return guard(svc.movement, since, until)
+
+    @app.get("/api/sources")
+    def sources(me: str = Me):
+        read(me)
+        return svc.cited_sources()
+
+    @app.get("/api/facts")
+    def facts(me: str = Me):
+        read(me)
+        return svc.facts_report()
+
+    @app.post("/api/facts/{fact}/{what}")
+    def fact(fact: str, what: str, body: Value, me: str = Me):
+        if what == "propose":
+            return guard(svc.propose_fact, me, fact, body.value)
+        if what not in ("confirm", "withdraw"):
+            raise HTTPException(404, "Use propose, confirm or withdraw.")
+        return guard(svc.settle_fact, me, fact, what == "confirm", body.value)
+
+    @app.get("/api/corrections")
+    def correction(url: str, me: str = Me):
+        return guard(svc.correction, me, url)
+
+    @app.post("/api/corrections")
+    def send_correction(body: Url, me: str = Me):
+        return guard(svc.correction, me, body.url, True)
+
+    @app.get("/api/plan")
+    def plan(hours: float = 8, me: str = Me):
+        read(me)
+        return guard(svc.plan, hours)
+
+    @app.get("/api/experiments")
+    def experiments(me: str = Me):
+        read(me)
+        return svc.experiments()
+
+    @app.post("/api/experiments/design")
+    def design(body: Fixes, me: str = Me):
+        read(me)
+        return guard(svc.design, body.fixes)
+
+    @app.post("/api/experiments", status_code=201)
+    def start(body: Fixes, me: str = Me):
+        return guard(svc.start_experiment, me, body.fixes)
+
+    @app.post("/api/experiments/{xid}/stop")
+    def stop(xid: str, me: str = Me):
+        guard(svc.stop_experiment, me, xid)
+        return {"id": xid, "stopped": True}
 
     @app.get("/api/alerts")
     def alerts(me: str = Me):

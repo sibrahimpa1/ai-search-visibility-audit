@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from . import answers as A, audit, checks, evals, review as R
+from . import answers as A, audit, checks, evals, facts as R, panel as P, plan as PL, review as RV
 from .crawl import SEARCH_BOTS
 from .site import BRAND, COMPETITORS, DOMAIN, FACTS, ORIGIN
 
@@ -21,6 +21,40 @@ def tidy(x):
     if isinstance(x, (list, tuple, set)):
         return [tidy(v) for v in (sorted(x) if isinstance(x, set) else x)]
     return x
+
+
+def key(c):
+    return "|".join(c)
+
+
+def engine_data(svc):
+    """What web/engine.js needs to go on from here: the cells, their causes and the demo assistants."""
+    book = {}
+    for q, b in P.BOOK.items():
+        book[q] = {"won": b["won"], "lost": b["lost"], "none": b["none"], "entries": [
+            dict({k: x[k] for k in ("text", "citations", "claims")}, says=[[f, v] for f, v, _ in R.read(x["text"])],
+                 **{k: v for k, v in A.judge(x["text"], x["citations"], set()).items() if k in ("ours", "mentioned", "competitors")}) for x in b["entries"]]}
+    return {"cells": [key(c) for c in P.CELLS], "engines": list(A.ENGINES), "target": P.TARGET, "bases": {key(c): svc.bases[c] for c in P.CELLS},
+            "base_keys": sorted(svc.base_keys), "high": sorted(r for r, v in checks.RULES.items() if v[0] == "high"), "lag": P.LAG, "wobble": P.WOBBLE,
+            "rate": P.BASE, "book": book, "asks": {q["id"]: q["asks"] for q in A.QUESTIONS}, "mix": PL.MIX, "facts": svc.facts(),
+            "weight": {r: checks.SEV_WEIGHT[v[0]] for r, v in checks.RULES.items()}}
+
+
+def week_rows(svc):
+    """Every week's answers as counts per catalogue entry."""
+    out = {}
+    for r in svc.s.list("poll", status="done", limit=5000):
+        w = out.setdefault(r["iso"], {"iso": r["iso"], "ts": 0, "cells": {}, "runs": {}})
+        w["ts"] = max(w["ts"], r["ts"])
+        for c in r["cells"]:
+            entries = [x["text"] for x in P.BOOK[c["q"]]["entries"]]
+            w["cells"][f"{c['q']}|{c['engine']}"] = [c["counts"]["cited"], c["n"]]
+            w["runs"][f"{c['q']}|{c['engine']}"] = [[entries.index(a["text"]), a["n"]] for a in c["answers"]]
+    return [out[k] for k in sorted(out)]
+
+
+def site_rows(svc):
+    return [{"ts": t, "keys": sorted(k)} for t, k in svc.site_log()]
 
 
 def svc_payload():
@@ -69,7 +103,7 @@ def payload():
     fixes = []
     for f in res["fixes"]:
         d = {k: v for k, v in f.items() if k != "apply"}
-        d["payloads"] = [] if f["ticket"] else [{"method": m, "endpoint": e, "body": b} for m, e, b in R.payloads(f)]
+        d["payloads"] = [] if f["ticket"] else [{"method": m, "endpoint": e, "body": b} for m, e, b in RV.payloads(f)]
         fixes.append(d)
     every = {k for f in res["fixes"] for k in f["resolves"]}
     return {
@@ -77,7 +111,7 @@ def payload():
         "pages": pages, "robots": res["crawl"]["robots"], "sitemap": res["crawl"]["sitemap"], "bots": SEARCH_BOTS,
         "findings": res["findings"], "causes": res["causes"], "rules": {k: {"severity": v[0], "title": v[1], "why": v[2]} for k, v in checks.RULES.items()},
         "questions": A.QUESTIONS, "engines": {k: {"name": v[0], "bot": v[1]} for k, v in A.ENGINES.items()}, "cells": res["cells"],
-        "expected_all": audit.expected_cells(res["cells"], every), "fixes": fixes, "people": R.PEOPLE,
+        "expected_all": audit.expected_cells(res["cells"], every), "fixes": fixes, "people": RV.PEOPLE,
         "health": res["health"], "visibility": res["visibility"], "after": {"health": res["after"]["health"], "llms_txt": res["after"]["llms_txt"]},
         "evals": evals.run(), "svc": svc_payload(),
     }

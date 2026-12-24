@@ -8,15 +8,16 @@ from .site import BRAND, COMPETITORS, DOMAIN, FACTS, ORIGIN
 
 ENGINES = {"chatgpt": ("ChatGPT search", "OAI-SearchBot"), "perplexity": ("Perplexity", "PerplexityBot"),
            "google_aio": ("Google AI Overviews", "Googlebot"), "claude": ("Claude", "ClaudeBot")}
+# asks: how often buyers ask it in a month, set by the client
 QUESTIONS = [
-    {"id": "q1", "text": "best invoicing software for small agencies", "target": "/", "intent": "Category"},
-    {"id": "q2", "text": "how much does tallyworks cost", "target": "/pricing", "intent": "Brand"},
-    {"id": "q3", "text": "tallyworks vs ledgerly", "target": "/compare/tallyworks-vs-ledgerly", "intent": "Comparison"},
-    {"id": "q4", "text": "how to send late payment reminders to clients", "target": "/blog/late-payment-reminders", "intent": "How-to"},
-    {"id": "q5", "text": "free invoice template for freelancers", "target": "/templates/invoice", "intent": "Resource"},
-    {"id": "q6", "text": "does tallyworks integrate with xero", "target": "/integrations/xero", "intent": "Brand"},
-    {"id": "q7", "text": "invoicing app that adds expenses with receipts", "target": "/features/expenses", "intent": "Category"},
-    {"id": "q8", "text": "is tallyworks soc 2 compliant", "target": "/security", "intent": "Brand"},
+    {"id": "q1", "asks": 2400, "text": "best invoicing software for small agencies", "target": "/", "intent": "Category"},
+    {"id": "q2", "asks": 880, "text": "how much does tallyworks cost", "target": "/pricing", "intent": "Brand"},
+    {"id": "q3", "asks": 590, "text": "tallyworks vs ledgerly", "target": "/compare/tallyworks-vs-ledgerly", "intent": "Comparison"},
+    {"id": "q4", "asks": 1900, "text": "how to send late payment reminders to clients", "target": "/blog/late-payment-reminders", "intent": "How-to"},
+    {"id": "q5", "asks": 1600, "text": "free invoice template for freelancers", "target": "/templates/invoice", "intent": "Resource"},
+    {"id": "q6", "asks": 320, "text": "does tallyworks integrate with xero", "target": "/integrations/xero", "intent": "Brand"},
+    {"id": "q7", "asks": 720, "text": "invoicing app that adds expenses with receipts", "target": "/features/expenses", "intent": "Category"},
+    {"id": "q8", "asks": 210, "text": "is tallyworks soc 2 compliant", "target": "/security", "intent": "Brand"},
 ]
 L, K, T = "https://ledgerly.example", "https://invoicekite.example", ORIGIN
 REVIEWS = "https://softwarereviews.example/tallyworks"
@@ -59,7 +60,7 @@ ANSWERS = {
 def claims(text):
     """Facts an answer states that can be checked against the site."""
     out = {}
-    for plan, price in re.findall(r"\b(Starter|Team|Agency)\b[^.$]{0,20}\$(\d+)\s*/\s*month", text, re.I):
+    for plan, price in re.findall(r"\b(Starter|Team|Agency)\b(?:(?!Starter|Team|Agency)[^.$]){0,20}\$(\d+)\s*/\s*month", text, re.I):
         out["price_" + plan.lower()] = int(price)
     for plan, price in re.findall(r"\$(\d+)\s*/\s*month for the (Starter|Team|Agency)", text, re.I):
         out["price_" + price.lower()] = int(plan)
@@ -69,8 +70,34 @@ def claims(text):
     return out
 
 
-def analyse(crawl, findings, answers=ANSWERS):
-    bots = crawl["robots"]["bots"]
+def wrong_facts(claimed, facts=FACTS):
+    return [{"fact": k, "said": v, "site": facts[k]} for k, v in claimed.items() if k in facts and facts[k] != v]
+
+
+def judge(text, cites, stale, facts=FACTS):
+    """One answer, read by code. stale: pages of the site whose facts are out of date or that only redirect."""
+    ours = [c[len(ORIGIN):] or "/" for c in cites if DOMAIN in c]
+    wrong = wrong_facts(claims(text), facts)
+    old = [p for p in ours if p in stale]
+    mentioned = BRAND.lower() in text.lower()
+    if ours and not wrong and not old:
+        status = "cited"
+    elif ours or (mentioned and wrong):
+        status = "wrong"
+    else:
+        status = "mentioned" if mentioned else "absent"
+    return {"status": status, "ours": ours, "wrong": wrong, "stale": old, "mentioned": mentioned,
+            "competitors": sorted({n for n, d in COMPETITORS.items() for c in cites if d in c})}
+
+
+def stale_pages(findings):
+    return {f["path"] for f in findings if f["rule"] in ("conflicting_facts", "redirect_chain")}
+
+
+def analyse(crawl, findings, answers=ANSWERS, facts=FACTS):
+    """answers: {(question, assistant): (text, citations)}, or a list of those, one per run. A cell
+    reports the most frequent outcome and, for repeated runs, how often each one came up."""
+    bots, stale = crawl["robots"]["bots"], stale_pages(findings)
     by_path = {}
     for f in findings:
         by_path.setdefault(f["path"], []).append(f)
@@ -78,20 +105,17 @@ def analyse(crawl, findings, answers=ANSWERS):
     for q in QUESTIONS:
         tgt = crawl["pages"].get(q["target"])
         for eng, (name, bot) in ENGINES.items():
-            text, cites = answers[(q["id"], eng)]
-            ours = [c[len(ORIGIN):] or "/" for c in cites if DOMAIN in c]
-            comp = sorted({n for n, d in COMPETITORS.items() for c in cites if d in c})
-            wrong = [{"fact": k, "said": v, "site": FACTS[k]} for k, v in claims(text).items() if k in FACTS and FACTS[k] != v]
-            stale = [p for p in ours if any(f["rule"] in ("conflicting_facts", "redirect_chain") for f in by_path.get(p, []))]
-            mentioned = BRAND.lower() in text.lower()
-            if ours and not wrong and not stale:
-                status = "cited"
-            elif ours or (mentioned and wrong):
-                status = "wrong"
-            elif mentioned:
-                status = "mentioned"
-            else:
-                status = "absent"
+            runs = answers.get((q["id"], eng))
+            if not runs:
+                continue
+            tally = {}
+            for text, cites in ([runs] if isinstance(runs, tuple) else runs):
+                k = (text, tuple(cites))
+                tally[k] = tally.get(k, 0) + 1
+            read = [dict(judge(t, list(c), stale, facts), text=t, citations=list(c), n=n) for (t, c), n in tally.items()]
+            counts = {s: sum(r["n"] for r in read if r["status"] == s) for s in ("cited", "wrong", "mentioned", "absent")}
+            status = max(counts, key=lambda s: counts[s])
+            top = max((r for r in read if r["status"] == status), key=lambda r: r["n"])
             causes = []
             if status != "cited":
                 if bots.get(bot) is False:
@@ -101,11 +125,13 @@ def analyse(crawl, findings, answers=ANSWERS):
                 for f in by_path.get(q["target"], []):
                     if f["severity"] in ("high", "medium"):
                         causes.append({"rule": f["rule"], "path": f["path"], "text": f["evidence"]})
-                for p in stale:
+                for p in top["stale"]:
                     for f in by_path.get(p, []):
                         causes.append({"rule": f["rule"], "path": p, "text": f"cites {p}: {f['evidence']}"})
-            cells.append({"q": q["id"], "engine": eng, "text": text, "citations": cites, "ours": ours, "competitors": comp,
-                          "mentioned": mentioned, "wrong": wrong, "status": status, "causes": causes})
+            cells.append({"q": q["id"], "engine": eng, "text": top["text"], "citations": top["citations"], "ours": top["ours"],
+                          "competitors": top["competitors"], "mentioned": top["mentioned"], "wrong": top["wrong"], "status": status, "causes": causes,
+                          "n": sum(counts.values()), "counts": counts,
+                          "answers": sorted(({k: r[k] for k in ("text", "citations", "n", "status", "wrong")} for r in read), key=lambda r: (-r["n"], r["text"]))})
     return cells
 
 

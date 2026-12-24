@@ -1,7 +1,36 @@
 """Evals: the audit against the planted truth, the AI answer checks against planted wrong facts,
-the draft checks against planted bad drafts, and the workflow guardrails."""
-from . import answers as A, audit, fixes as F, review as R
+the draft checks against planted bad drafts, real changes against quiet weeks, and the workflow guardrails."""
+from . import answers as A, audit, experiments as X, fixes as F, panel as P, review as R
 from .site import CONTROL, FakeWeb, PLANTED
+
+
+DAY = 86400.0
+
+
+def quiet(name, weeks, change=None):
+    """Weeks of runs in which nothing changes, except that from week `change[1]` on the cells in change[0] are lost no more."""
+    good = {q: {i for i, x in enumerate(b["entries"]) if x["good"]} for q, b in P.BOOK.items()}
+    cells, start = change or ((), 0)
+    return [{"iso": f"{name}-{w}", "ts": w * 7 * DAY, "cells": {
+        c: (sum(i in good[c[0]] for i in P.draw(*c, f"{name}-{w}", 20, "lost" if c in cells and w < start else "won")), 20) for c in P.CELLS}} for w in range(weeks)]
+
+
+def signal():
+    """Does the measuring hold up: alarms in quiet weeks, planted changes, and experiments with and without an effect."""
+    weeks = quiet("eval", 40)
+    still = {c: [frozenset()] * len(weeks) for c in P.CELLS}
+    moved = [P.movement(weeks, still, i - 1, i) for i in range(1, len(weeks))]
+    alarms = sum(any(m["real"] for m in w.values()) for w in moved)
+    plain = sum(any(abs(m["delta"]) >= 0.2 for m in w.values()) for w in moved)
+    page, treated = "/security", [("q8", e) for e in A.ENGINES]
+    bases, site = {c: [] for c in P.CELLS}, [(0.0, {f"missing_description:{page}"}), (4 * 7 * DAY + 1, set())]
+    x = {"id": "E-eval", "keys": [f"missing_description:{page}"], "started": 4 * 7 * DAY + 1, "decide": 8 * 7 * DAY, "ended": None, "treated": treated}
+    effect = [X.analyse(dict(x, id=f"E-{s}"), quiet(f"real{s}", 9, (treated, 5)), site, bases)["verdict"] for s in range(10)]
+    none = [X.analyse(dict(x, id=f"E-{s}"), quiet(f"null{s}", 9), site, bases)["verdict"] for s in range(20)]
+    n = len(moved)
+    return [{"case": f"Quiet weeks that raise an alarm: {alarms} of {n} (a 20-point rule: {plain} of {n})", "ok": alarms <= 0.15 * n},
+            {"case": f"Experiments with a real effect found: {effect.count('worked')} of 10", "ok": effect.count("worked") >= 9},
+            {"case": f"Experiments with no effect that claim one: {20 - none.count('no effect')} of 20", "ok": none.count("no effect") >= 17}]
 
 
 def run():
@@ -61,6 +90,7 @@ def run():
     guards.append({"guard": "Shipping twice sends once", "held": again["status"] == "already shipped" and len(b3.wp.calls) == 1})
     no_new = all(not f["introduces"] for f in res["fixes"])
     guards.append({"guard": "No fix introduces a new finding", "held": no_new})
-    ok = (all(r["found"] for r in recall) and not false_pos and all(not c["findings"] for c in control) and all(a["ok"] for a in answer_cases)
+    sig = signal()
+    ok = (all(s["ok"] for s in sig) and all(r["found"] for r in recall) and not false_pos and all(not c["findings"] for c in control) and all(a["ok"] for a in answer_cases)
           and all(d["ok"] for d in drafts) and all(g["held"] for g in guards))
-    return {"ok": ok, "recall": recall, "false_positives": false_pos, "control": control, "answers": answer_cases, "drafts": drafts, "guards": guards}
+    return {"ok": ok, "recall": recall, "false_positives": false_pos, "control": control, "answers": answer_cases, "drafts": drafts, "signal": sig, "guards": guards}

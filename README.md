@@ -42,7 +42,10 @@ Python 3.9+ with the standard library. The tests also use Node.js, to check that
 The audit is one moment. The service keeps watching (`sightline/service.py`, FastAPI in `sightline/api.py`, SQLite through `sightline/platform`):
 
 - **Weekly crawl.** A job crawls the site every Monday and compares the findings with the last crawl by fingerprint (rule and page). A new high-severity finding on a page a buyer question depends on (noindex, a robots block, a redirect, a page that needs JavaScript) raises an alert in Slack the same morning, with the answers at risk. The alert closes itself when a later crawl no longer sees the problem.
-- **Weekly answers.** One job per assistant asks the buyer questions again. Code reads each answer as in the audit, and the result is kept per week, so the team sees when each assistant picks a fix up. A rate limit retries with backoff.
+- **Sampled answers.** One job per assistant asks each buyer question 20 times a week, because one answer is one draw. A change counts as real only if it is larger than the movement that assistant shows in weeks when nothing changed (Fisher's exact test on runs discounted for that movement, corrected for looking at 32 answers at once). A job that fails part way continues from the last finished question.
+- **Experiments.** A fix ships to the answers it can reach and is compared with the answers it cannot, only over weeks in which the assistant had read that change and no other. The decision date is fixed at the start, and changes that touch the measured answers wait.
+- **Plan.** An answer returns only when every cause is gone, so the planner searches sets of fixes for the most correct answers a month within the hours available.
+- **Facts and sources.** A registry of brand facts is checked against the site, its structured data, the outside pages assistants cite and the answers; a wrong answer is traced to the page that feeds it, and a correction request is drafted from the registry. A new value needs a second person.
 - **Ship, then verify.** A fix ships only with the approvals it needs, through its own job, with idempotency keys on every WordPress call: a 502 retries and nothing is written twice. A fix whose page changed since the audit goes to the error queue instead of being retried. An hour later a crawl checks that every finding the fix was meant to clear is gone, and a fix that stops holding later raises an alert.
 - **Roles and audit.** SEO lead, web lead, client (read only) and admin. Every action and every refusal is written to a hash-chained audit log. Jobs, errors (retry or drop), settings and structured JSON logs are in the admin view and the API.
 - **Adapters.** The crawler, WordPress, ChatGPT search, Perplexity, Google AI Overviews, Claude and Slack are interfaces with a mock behind each one. The live clients are not written: the service runs on the demo site.
@@ -59,7 +62,10 @@ curl -H "X-User: maya" localhost:8009/api/share
 
 | Endpoint | Who |
 |---|---|
-| `GET /api/fixes`, `/api/answers`, `/api/share`, `/api/crawls`, `/api/alerts`, `/api/shipped` | everyone |
+| `GET /api/fixes`, `/api/answers`, `/api/answers.csv`, `/api/movement`, `/api/sources`, `/api/facts`, `/api/plan?hours=`, `/api/experiments`, `/api/share`, `/api/crawls`, `/api/alerts`, `/api/shipped` | everyone |
+| `POST /api/experiments`, `/api/experiments/{id}/stop` | SEO lead, web lead |
+| `POST /api/facts/{id}/propose`, `/confirm`, `/withdraw` | SEO lead, client; never both steps by one person |
+| `POST /api/corrections` | SEO lead |
 | `POST /api/fixes/{id}/approve`, `/api/fixes/{id}/ship`, `/api/fixes/{id}/reject` | SEO lead, web lead (each fix names its approvals) |
 | `POST /api/tickets/{id}/assign` | SEO lead |
 | `POST /api/crawls`, `/api/answers/poll` | SEO lead, web lead, admin |

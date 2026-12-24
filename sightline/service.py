@@ -6,8 +6,12 @@ hash-chained audit log.
   by fingerprint (rule and page): what is new, what is gone. A new high-severity finding on a page
   that a buyer question depends on (a noindex, a robots block, a redirect) raises an alert the same
   morning, before assistants re-read the page.
-- Every week a job per assistant asks the buyer questions again. Code reads each answer: is the
-  site cited, are the facts right, and which findings explain a lost answer. A rate limit retries.
+- Every week a job per assistant asks each buyer question many times. Code reads every answer: is
+  the site cited, are the facts right, and which findings explain a lost answer. A job that fails
+  part way continues from the last question it finished.
+- Experiments ship one change and hold the answers it can reach against the ones it cannot. While
+  one runs, no other change to the pages it measures can ship.
+- The fact registry says what is true. A new value needs a second person before it counts.
 - Fixes ship only after the approvals they need, each through its own job with idempotency keys,
   so a WordPress timeout retries without writing twice. An hour later a re-crawl checks that every
   finding the fix was meant to clear is gone; if one is not, the fix is marked as not holding.
@@ -15,19 +19,23 @@ hash-chained audit log.
 from __future__ import annotations
 
 import calendar
+import csv
+import io
 import logging
 import re
 import threading
 import time
 
-from . import answers as A, audit as audit_mod, checks, crawl as C, fixes as F
+from datetime import date
+
+from . import answers as A, audit as audit_mod, checks, crawl as C, experiments as X, facts as R, fixes as F, panel as P, plan as PL, sources as SRC
 from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
 from .platform.store import Store
 from .review import Board
-from .site import BRAND, ORIGIN, FakeWeb
+from .site import ORIGIN, FakeWeb
 
 log = logging.getLogger("sightline")
 
@@ -37,14 +45,14 @@ PERMISSIONS = {
     "crawl.run": ["SEO lead", "Web lead", "Admin"], "fix.approve": ["SEO lead", "Web lead"], "fix.ship": ["SEO lead", "Web lead"],
     "ticket.assign": ["SEO lead"], "errors.manage": ["Admin"], "settings.edit": ["Admin"],
     "read": ["SEO lead", "Web lead", "Client", "Admin"], "ops.read": ["SEO lead", "Web lead", "Admin"],
+    "experiment.run": ["SEO lead", "Web lead"], "fact.change": ["SEO lead", "Client"], "correction.send": ["SEO lead"],
 }
-DEFAULT_SETTINGS = {"crawl_weekday": "Mon", "crawl_hour": 6, "poll_hour": 12, "verify_after_min": 60,
+DEFAULT_SETTINGS = {"crawl_weekday": "Mon", "crawl_hour": 6, "poll_hour": 12, "verify_after_min": 60, "runs": P.RUNS,
                     "alert_channel": "#seo-alerts", "alert_rules": ["noindex", "blocked_ai_crawler", "redirect_chain", "broken_link", "js_only"]}
 ENGINE_ADAPTER = {"chatgpt": "ChatGPT search", "perplexity": "Perplexity", "google_aio": "Google AI Overviews", "claude": "Claude"}
 ENV = {"Site crawler": ["SITE_ORIGIN"], "WordPress": ["WP_BASE_URL", "WP_USER", "WP_APP_PASSWORD"],
        "ChatGPT search": ["OPENAI_API_KEY"], "Perplexity": ["PERPLEXITY_API_KEY"],
        "Google AI Overviews": ["SERPAPI_KEY"], "Claude": ["ANTHROPIC_API_KEY"], "Slack": ["SLACK_WEBHOOK_URL"]}
-QUESTIONS = {q["id"]: q for q in A.QUESTIONS}
 
 
 def fmt(ts):
@@ -61,7 +69,20 @@ def iso(ts):
     return time.strftime("%Y-%m-%d", time.gmtime(ts))
 
 
+def _monday_after(ts):
+    """Noon on the first Monday at or after ts: when the answers of that week are in."""
+    noon = int(ts // 86400) * 86400 + 12 * 3600
+    while noon < ts or time.gmtime(noon).tm_wday != 0:
+        noon += 86400
+    return float(noon)
+
+
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def csv_safe(x):
+    """Answers are written by other people's models. A cell that a spreadsheet would run as a formula is quoted."""
+    return "'" + x if isinstance(x, str) and x.lstrip()[:1] in tuple("=+-@") or isinstance(x, str) and x[:1] in ("\t", "\r", "\n") else x
 
 
 def _whole(lo, hi):
@@ -89,7 +110,7 @@ def _rules(v):
 
 
 VALID = {"crawl_weekday": _one_of(WEEKDAYS), "crawl_hour": _whole(0, 23), "poll_hour": _whole(0, 23),
-         "verify_after_min": _whole(5, 1440), "alert_channel": _channel, "alert_rules": _rules}
+         "verify_after_min": _whole(5, 1440), "runs": _whole(5, 50), "alert_channel": _channel, "alert_rules": _rules}
 
 
 def fp(f):
@@ -130,11 +151,14 @@ class Service:
         self.adapters = adapters or {k: Mock(k) for k in ENV}
         self.board.wp = WordPressOut(self.adapters["WordPress"], self.board.wp, self.s)
         self.site_versions = [(self.s.clock(), self.web.copy(), "as audited")]
+        self.base_keys = {fp(f) for f in self.base["findings"]} | self._missing(self.base["crawl"])
+        self.bases = {(c["q"], c["engine"]): P.causes(c) for c in self.base["cells"]}
+        self.outside = SRC.outside()
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
                 self.s.set_setting(k, v)
         self.jobs.handler("crawl.run")(lambda p, j: self._crawl(p))
-        self.jobs.handler("answers.poll")(lambda p, j: self._poll(p))
+        self.jobs.handler("answers.poll")(lambda p, j: self._poll(p, j))
         self.jobs.handler("fix.ship")(lambda p, j: self._ship(p))
         self.jobs.handler("notify")(lambda p, j: self.adapters["Slack"].call("send", channel=self.s.setting("alert_channel"), text=p["text"]))
         self._restore()
@@ -207,7 +231,7 @@ class Service:
         gone = sorted(before - set(now_fp))
         cid = f"C-{self.s.total('crawl') + 1:02d}"
         rec = {"id": cid, "at": fmt(now), "ts": now, "reason": p["reason"], "by": p.get("by"), "pages": len(c["pages"]),
-               "health": checks.health(found), "fingerprints": sorted(now_fp), "new": new, "gone": gone,
+               "health": checks.health(found), "fingerprints": sorted(now_fp), "missing": sorted(self._missing(c)), "new": new, "gone": gone,
                "site_version": len(self.site_versions)}
         self.s.put("crawl", cid, rec)
         # shipped fixes are verified by this crawl: every finding the fix was meant to clear must be gone
@@ -237,6 +261,10 @@ class Service:
                 a.update(resolved_at=fmt(now), resolved_by_crawl=cid)
                 self.s.put("alert", a["id"], {k: v for k, v in a.items() if not k.startswith("_")}, status="resolved")
                 self.audit.record("system", "alert.resolved", a["id"], {"crawl": cid})
+        for x in self.s.list("correction", status="sent"):  # did the publisher put it right?
+            if not self._outside_wrong(x["url"]):
+                self.s.put("correction", x["url"], dict({k: v for k, v in x.items() if not k.startswith("_")}, corrected_at=fmt(now)), status="corrected")
+                self.audit.record("system", "correction.seen", x["url"], {"crawl": cid})
         log.info("crawl done", extra={"ctx": {"crawl": cid, "health": rec["health"], "new": len(new), "gone": len(gone)}})
         return {"crawl": cid, "health": rec["health"], "new": [fp(f) for f in new], "gone": gone}
 
@@ -245,33 +273,265 @@ class Service:
         if user is not None:
             self._require(user, "crawl.run")
         d = day(self.s.clock())
-        return [self.jobs.enqueue("answers.poll", {"engine": e, "week": d}, key=f"poll:{e}:{iso(self.s.clock())}")["id"] for e in (engines or A.ENGINES)]
+        return [self.jobs.enqueue("answers.poll", {"engine": e, "week": d, "iso": iso(self.s.clock())}, key=f"poll:{e}:{iso(self.s.clock())}")["id"] for e in (engines or A.ENGINES)]
 
     def last_cells(self):
         latest = {}
-        for r in self.s.list("poll"):
+        for r in self.s.list("poll", status="done", limit=5000):
             latest[r["engine"]] = r
         if not latest:
             return self.base["cells"]
         return [c for e in A.ENGINES for c in (latest[e]["cells"] if e in latest else [x for x in self.base["cells"] if x["engine"] == e])]
 
-    def _poll(self, p):
-        eng = p["engine"]
-        api = self.adapters[ENGINE_ADAPTER[eng]]
-        answers = {k: v for k, v in A.ANSWERS.items()}
-        for q in A.QUESTIONS:
-            r = api.call("ask", question=q["text"], qid=q["id"], engine=eng)
-            answers[(q["id"], eng)] = (r["text"], r["citations"])
+    def _poll(self, p, job=None):
+        eng, now = p["engine"], self.s.clock()
+        api, rid = self.adapters[ENGINE_ADAPTER[eng]], f"{eng}:{p['iso']}"
+        part = self.s.get("poll", rid)
+        if part and part["_status"] == "done":
+            return {"engine": eng, "cited": part["cited"], "changed": len(part["changed"])}
+        got = part["got"] if part else {}
+        for q in A.QUESTIONS:  # each finished question is saved, so a retry does not ask (and pay) again
+            if q["id"] in got:
+                continue
+            runs = []
+            for i in range(self.s.setting("runs")):
+                r = api.call("ask", question=q["text"], qid=q["id"], engine=eng, run=i)
+                runs.append([str(r["text"])[:4000], [str(u) for u in r["citations"]][:20]])
+            got[q["id"]] = runs
+            self.s.put("poll", rid, {"id": rid, "engine": eng, "got": got}, status="partial")
+            if job:
+                self.jobs.beat(job)
         c = C.crawl(self._site(), ORIGIN)
-        cells = [x for x in A.analyse(c, checks.run(c), answers) if x["engine"] == eng]
+        cells = A.analyse(c, checks.run(c), {(q, eng): [(t, u) for t, u in runs] for q, runs in got.items()}, self.facts())
         prev = {x["q"]: x["status"] for x in self.last_cells() if x["engine"] == eng}
-        rid = f"{eng}:{p['week']}"
-        rec = {"id": rid, "engine": eng, "week": p["week"], "at": fmt(self.s.clock()), "cells": cells,
+        rec = {"id": rid, "engine": eng, "week": p["week"], "iso": p["iso"], "ts": now, "at": fmt(now), "cells": cells,
                "cited": sum(x["status"] == "cited" for x in cells), "changed": [{"q": x["q"], "from": prev.get(x["q"]), "to": x["status"]}
                                                                                for x in cells if prev.get(x["q"]) != x["status"]]}
-        self.s.put("poll", rid, rec)
+        self.s.put("poll", rid, rec, status="done")
         log.info("answers polled", extra={"ctx": {"engine": eng, "week": p["week"], "cited": rec["cited"]}})
+        for x in self.experiments() if self.s.total("experiment") else []:
+            if x["result"]["verdict"] not in ("running", "stopped"):
+                self.notify(f"{x['id']} is decided: {x['result']['verdict']}", f"decided:{x['id']}")
         return {"engine": eng, "cited": rec["cited"], "changed": len(rec["changed"])}
+
+    # ---------------------------------------------------------------- what the runs say
+    @staticmethod
+    def _missing(c):
+        return {f"missing_page:{q['target']}" for q in A.QUESTIONS if (c["pages"].get(q["target"]) or {}).get("status") != 200}
+
+    def site_log(self):
+        """The findings open after each crawl, oldest first: what an assistant could have read, and when."""
+        return [(0.0, self.base_keys)] + [(c["ts"], set(c["fingerprints"]) | set(c.get("missing", ()))) for c in self.s.list("crawl", limit=5000) if "ts" in c]
+
+    def weeks(self):
+        """Weeks in which every assistant answered: [{iso, week, ts, cells: {(q, engine): (cited, runs)}}]."""
+        by = {}
+        for r in self.s.list("poll", status="done", limit=5000):
+            w = by.setdefault(r["iso"], {"iso": r["iso"], "week": r["week"], "ts": r["ts"], "cells": {}, "engines": 0})
+            w["ts"], w["engines"] = max(w["ts"], r["ts"]), w["engines"] + 1
+            w["cells"].update({(c["q"], c["engine"]): (c["counts"]["cited"], c["n"]) for c in r["cells"]})
+        return [by[k] for k in sorted(by) if by[k]["engines"] == len(A.ENGINES)]
+
+    def _measured(self):
+        weeks, site = self.weeks(), self.site_log()
+        sigs = P.signatures(site, weeks, self.bases)
+        return weeks, site, sigs, P.spreads(weeks, sigs)
+
+    def movement(self, since=None, until=None):
+        """Each answer between two weeks, and whether the difference is real. Defaults to the last two weeks."""
+        weeks, _, sigs, phi = self._measured()
+        ix = {w["iso"]: i for i, w in enumerate(weeks)}
+        for name in (since, until):
+            if name is not None and name not in ix:
+                raise KeyError(name)
+        if len(weeks) < 2:
+            raise ValueError("two weeks of answers are needed to compare")
+        b = ix[until] if until else len(weeks) - 1
+        a = ix[since] if since else b - 1
+        if a >= b:
+            raise ValueError("compare an earlier week with a later one")
+        moved = P.movement(weeks, sigs, a, b)
+        return {"since": weeks[a]["iso"], "until": weeks[b]["iso"], "spread": phi,
+                "cells": [{"q": c[0], "engine": c[1], "before": list(weeks[a]["cells"][c]), "after": list(weeks[b]["cells"][c]), **moved[c]} for c in P.CELLS]}
+
+    def cited_sources(self):
+        """The pages cited in the latest answers, and for each page not ours what it offers that our page lacks."""
+        cells, today, web = self.last_cells(), date.fromisoformat(iso(self.s.clock())), self._site()
+        out = []
+        for r in SRC.cited([c for c in cells if c.get("answers")]):
+            gaps = []
+            if r["kind"] != "ours" and r["url"] in self.outside:
+                for q in A.QUESTIONS:
+                    if not any(k.startswith(q["id"] + "|") for k in r["by"]):
+                        continue
+                    body = SRC.target_body(web, q["target"])
+                    ours = SRC.profile(body, q["text"], today) if body else None
+                    gaps.append({"q": q["id"], "page": q["target"] if body else None,
+                                 "features": SRC.compare(ours, SRC.profile(self.outside[r["url"]], q["text"], today))})
+            out.append(dict(r, gaps=gaps))
+        return out
+
+    def answers_csv(self):
+        """The latest answers, one row per cell, safe to open in a spreadsheet."""
+        q = {x["id"]: x["text"] for x in A.QUESTIONS}
+        rows = [["question", "assistant", "runs", "cited", "wrong", "named", "not mentioned", "most frequent answer", "sources"]]
+        rows += [[q[c["q"]], A.ENGINES[c["engine"]][0], c["n"], *(c["counts"][s] for s in P.STATUSES), c["text"], " ".join(c["citations"])] for c in self.last_cells()]
+        buf = io.StringIO()
+        csv.writer(buf).writerows([[csv_safe(x) for x in r] for r in rows])
+        return buf.getvalue()
+
+    # ---------------------------------------------------------------- facts
+    def facts(self):
+        return {f["id"]: (self.s.get("fact", f["id"]) or f)["value"] for f in R.REGISTRY}
+
+    def facts_report(self):
+        values, stated = self.facts(), R.statements(C.crawl(self._site(), ORIGIN), self.outside)
+        cells = [c for c in self.last_cells() if c.get("answers")]
+        out = []
+        for f in R.REGISTRY:
+            rec, mine = self.s.get("fact", f["id"]) or {}, [s for s in stated if s["fact"] == f["id"]]
+            said, wrong = R.said(cells, f["id"], values)
+            out.append({"id": f["id"], "label": f["label"], "value": values[f["id"]], "proposed": rec.get("proposed"), "version": rec.get("_version", 0),
+                        "stated": [dict(s, ok=s["value"] == values[f["id"]]) for s in mine], "said": sorted(said.items(), key=lambda x: -x[1]),
+                        "wrong": R.origins(wrong, mine)})
+        return out
+
+    def _fact(self, fid):
+        if fid not in R.BY_ID:
+            raise KeyError(fid)
+        rec = self.s.get("fact", fid)
+        return ({k: v for k, v in rec.items() if not k.startswith("_")}, rec["_version"]) if rec else ({"id": fid, "value": R.BY_ID[fid]["value"], "was": R.BY_ID[fid]["was"], "proposed": None}, None)
+
+    def propose_fact(self, user, fid, value):
+        """Step one of a change. Returns what would become out of date if it is confirmed."""
+        self._require(user, "fact.change")
+        rec, version = self._fact(fid)
+        R.check(fid, value)
+        if value == rec["value"]:
+            raise ValueError("that is already the value")
+        rec["proposed"] = {"value": value, "by": user, "at": fmt(self.s.clock())}
+        self.s.put("fact", fid, rec, expect_version=version)
+        self.audit.record(user, "fact.proposed", fid, {"from": rec["value"], "to": value}, USERS[user]["role"])
+        return R.impact(fid, value, R.statements(C.crawl(self._site(), ORIGIN), self.outside), [c for c in self.last_cells() if c.get("answers")])
+
+    def settle_fact(self, user, fid, accept, value):
+        """Step two, by someone else. value is what they saw, so a proposal swapped in between is not confirmed blind."""
+        self._require(user, "fact.change")
+        rec, version = self._fact(fid)
+        p = rec["proposed"]
+        if not p or p["value"] != value:
+            raise ValueError("the proposal changed; look at it again")
+        if accept and p["by"] == user:
+            self._refuse(user, "fact.change", "a new value needs a second person")
+        if accept:
+            rec.update(value=value, was=[rec["value"]] + [w for w in rec["was"] if w != value])
+        rec["proposed"] = None
+        self.s.put("fact", fid, rec, expect_version=version)
+        self.audit.record(user, "fact.confirmed" if accept else "fact.withdrawn", fid, {"value": value, "by": p["by"]}, USERS[user]["role"])
+        return rec
+
+    def _outside_wrong(self, url):
+        values = self.facts()
+        return [s for s in R.statements({"pages": {}}, {url: self.outside[url]}) if s["value"] != values[s["fact"]]]
+
+    def correction(self, user, url, send=False):
+        """The request to an outside publisher to put wrong facts right. Sending is recorded once."""
+        self._require(user, "correction.send" if send else "read")
+        if url not in self.outside:
+            raise KeyError(url)
+        values, wrong = self.facts(), self._outside_wrong(url)
+        if not wrong:
+            raise ValueError("nothing on this page contradicts the registry")
+        text = R.letter(url, wrong, values)
+        if send:
+            if self.s.get("correction", url):
+                raise ValueError("a request to this publisher is already open")
+            self.s.put("correction", url, {"url": url, "by": user, "at": fmt(self.s.clock()), "facts": [s["fact"] for s in wrong]}, status="sent")
+            self.audit.record(user, "correction.sent", url, {"facts": len(wrong)}, USERS[user]["role"])
+        return {"url": url, "wrong": wrong, "text": text, "sent": bool(self.s.get("correction", url))}
+
+    # ---------------------------------------------------------------- plan
+    def open_fixes(self):
+        here = P.open_at(self.site_log(), self.s.clock())
+        return [{"id": f["id"], "hours": PL.hours(f), "clears": PL.clears(f)} for f in self.base["fixes"]
+                if not self.board.state[f["id"]]["shipped"] and not self.board.state[f["id"]]["rejected"] and any(k in here for k in PL.clears(f))]
+
+    def plan(self, budget):
+        """The fixes that win the most correct answers a month in this many hours."""
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 <= budget <= 400:
+            raise ValueError("hours must be from 0 to 400")
+        weeks = self.weeks()
+        if not weeks:
+            raise ValueError("there are no answers yet")
+        here, rates = P.open_at(self.site_log(), self.s.clock()), weeks[-1]["cells"]
+        causes = {c: [k for k in self.bases[c] if k in here] for c in P.CELLS}
+        settled = {c: (causes[c] or P.relevant(*c, self.bases[c], P.open_at(self.site_log(), weeks[-1]["ts"] - P.LAG[c[1]] * 86400)) & set(self.bases[c])) for c in P.CELLS}
+        r = PL.best(rates, causes, PL.clean_rates(rates, settled), self.open_fixes(), budget, locked=self.locked())
+        return dict(r, now=PL.correct_a_month(rates), locked=sorted(self.locked()))
+
+    # ---------------------------------------------------------------- experiments
+    def experiments(self):
+        weeks, site = self.weeks(), self.site_log()
+        return [dict({k: v for k, v in x.items() if not k.startswith("_")}, result=X.analyse(x, weeks, site, self.bases)) for x in self.s.list("experiment")]
+
+    def running(self):
+        """Experiments whose decision date has not come."""
+        return [x for x in self.s.list("experiment", status="running") if self.s.clock() < x["decide"]]
+
+    def locked(self):
+        """Fixes that would disturb a running experiment: they touch an answer it treats."""
+        out = {}
+        for x in self.running():
+            treated = {tuple(c) for c in x["treated"]}
+            for f in self.base["fixes"]:
+                if f["id"] not in x["fixes"] and any(P.relevant(*c, self.bases[c], PL.clears(f)) for c in treated):
+                    out[f["id"]] = x["id"]
+        return out
+
+    def design(self, fids):
+        keys = sorted({k for f in fids for k in PL.clears(self.fixes[f])})
+        weeks, site, _, _ = self._measured()
+        return dict(X.design(keys, weeks, site, self.bases, self.s.clock()), keys=keys)
+
+    def start_experiment(self, user, fids):
+        """Fixes the decision date and the two groups, then ships the change."""
+        self._require(user, "experiment.run")
+        fids = sorted(set(fids))
+        if not fids:
+            raise ValueError("choose a fix to test")
+        with self.mutex:
+            for f in fids:
+                if self.fixes[f]["ticket"]:
+                    raise ValueError("a ticket can't be shipped on a date, so it can't be tested")
+                if self.board.state[f]["shipped"]:
+                    raise ValueError(f"{f} has already shipped")
+                if not self.board.ready(f):
+                    raise ValueError(f"{f} still needs its approvals")
+                if f in self.locked():
+                    raise ValueError(f"{f} touches answers that {self.locked()[f]} is measuring")
+            d = self.design(fids)
+            if d["problem"]:
+                raise ValueError(d["problem"])
+            now = self.s.clock()
+            xid = f"E-{self.s.total('experiment') + 1}"
+            rec = {"id": xid, "fixes": fids, "keys": d["keys"], "by": user, "started": now, "at": fmt(now), "ended": None,
+                   "decide": _monday_after(now + d["decide_days"] * 86400 - 7 * 86400), "detectable": d["detectable"],
+                   "treated": [[c["q"], c["engine"]] for c in d["treated"]]}
+            self.s.put("experiment", xid, rec, status="running")
+        self.audit.record(user, "experiment.started", xid, {"fixes": fids, "decide": iso(rec["decide"])}, USERS[user]["role"])
+        for f in fids:
+            self.ship(user, f)
+        return rec
+
+    def stop_experiment(self, user, xid):
+        self._require(user, "experiment.run")
+        x = self.s.get("experiment", xid)
+        if x is None:
+            raise KeyError(xid)
+        if x["_status"] != "running" or self.s.clock() >= x["decide"]:
+            raise ValueError("this experiment is over")
+        self.s.put("experiment", xid, dict({k: v for k, v in x.items() if not k.startswith("_")}, ended=self.s.clock()), status="stopped", expect_version=x["_version"])
+        self.audit.record(user, "experiment.stopped", xid, {}, USERS[user]["role"])
 
     # ---------------------------------------------------------------- approvals and shipping
     def approve(self, user, fid):
@@ -317,6 +577,8 @@ class Service:
             missing = [r for r in fx["approvals"] if r not in st["approved_by"]]
             self._refuse(user, "fix.ship", "not approved yet: needs the " + " and ".join({"seo": "SEO lead", "web": "web lead"}[m] for m in missing)
                          if missing else "this fix can't ship")
+        if fid in self.locked():
+            raise ValueError(f"{fid} touches answers that experiment {self.locked()[fid]} is measuring; it can ship after the experiment")
         r = self.jobs.enqueue("fix.ship", {"fix": fid, "by": user}, key=f"ship:{fid}")
         if r["duplicate"] and r["status"] == "dead":  # it failed for good last time; a new click is a new try
             self.jobs.retry(r["id"], user)
@@ -382,14 +644,14 @@ class Service:
     def share(self):
         """Answer share per assistant and week: the share of buyer questions whose answer cites a correct page."""
         out = {}
-        for r in self.s.list("poll"):
+        for r in self.s.list("poll", status="done", limit=5000):
             out.setdefault(r["week"], {})[r["engine"]] = r["cited"]
         return out
 
 
 # ---------------------------------------------------------------- the demo month
 T0 = calendar.timegm((2026, 12, 3, 9, 0, 0))  # Thursday 3 December, 09:00
-LAG = {"chatgpt": 7, "perplexity": 7, "claude": 7, "google_aio": 14}  # days until an assistant answers from a change
+LAG = P.LAG
 
 
 def at(d, h, m=0):
@@ -398,42 +660,33 @@ def at(d, h, m=0):
 
 
 class Assistants:
-    """Stands in for the four assistants: each answers from the site as it was when it last read
-    it, LAG days ago. An answer comes back once every cause the audit named is gone from that copy
-    of the site, and is lost again if a page it relies on breaks."""
+    """Stands in for the four assistants: each answers from the site as it was when it last read it,
+    LAG days ago, and not the same way every time. An answer comes back once every cause the audit
+    named is gone from that copy of the site, and is lost again if the page it relies on breaks."""
 
     def __init__(self, svc):
-        self.svc, self.cache = svc, {}
+        self.svc, self.crawled, self.drawn = svc, {}, {}
         self.base = {(c["q"], c["engine"]): c for c in svc.base["cells"]}
-        self.base_keys = {fp(f) for f in svc.base["findings"]}
+        self.high = {r for r, v in checks.RULES.items() if v[0] == "high"}
 
     def seen(self, eng):
         cutoff = self.svc.s.clock() - LAG[eng] * 86400
         versions = [v for v in self.svc.site_versions if v[0] <= cutoff] or self.svc.site_versions[:1]
         web = versions[-1][1]
-        if id(web) not in self.cache:
+        if id(web) not in self.crawled:
             c = C.crawl(web, ORIGIN)
-            self.cache[id(web)] = (c, {fp(f): f for f in checks.run(c)})
-        return self.cache[id(web)]
+            self.crawled[id(web)] = {fp(f) for f in checks.run(c)} | Service._missing(c)
+        return self.crawled[id(web)]
 
-    def ask(self, question, qid, engine):
-        text, cites = A.ANSWERS[(qid, engine)]
-        cell, (c, keys) = self.base[(qid, engine)], self.seen(engine)
-        bot = A.ENGINES[engine][1]
-        target = QUESTIONS[qid]["target"]
-        if cell["status"] == "cited":
-            broke = [k for k, f in keys.items() if k not in self.base_keys and f["path"] == target and f["severity"] == "high"]
-            if broke or c["robots"]["bots"].get(bot) is False:
-                return {"text": f"I couldn't find a current page about this on the {BRAND} website.", "citations": []}
-            return {"text": text, "citations": cites}
-
-        def cleared(k):
-            if k["rule"] == "blocked_ai_crawler":
-                return c["robots"]["bots"].get(bot) is not False
-            return k["rule"] != "missing_page" and f"{k['rule']}:{k['path']}" not in keys
-        if cell["causes"] and all(cleared(k) for k in cell["causes"]):
-            return {"text": A.ANSWERS[(qid, "claude")][0], "citations": [ORIGIN + (target if target != "/" else "/")]}
-        return {"text": text, "citations": cites}
+    def ask(self, question, qid, engine, run=0):
+        day_key, runs = iso(self.svc.s.clock()), self.svc.s.setting("runs")
+        key = (qid, engine, day_key, runs)
+        if key not in self.drawn:
+            st = P.state(self.base[(qid, engine)], self.svc.bases[(qid, engine)], self.seen(engine), self.svc.base_keys, self.high)
+            fixed = [x["url"] for x in self.svc.s.list("correction", status="corrected")]
+            self.drawn[key] = P.draw(qid, engine, day_key, runs, st, fixed)
+        x = P.BOOK[qid]["entries"][self.drawn[key][run]]
+        return {"text": x["text"], "citations": x["citations"]}
 
 
 def demo_service(store):
