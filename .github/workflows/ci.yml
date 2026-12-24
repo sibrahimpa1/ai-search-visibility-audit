@@ -3,8 +3,14 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +29,7 @@ jobs:
         with:
           node-version: "20"
       - run: pip install -r requirements.txt
-      - name: Tests (crawler, checks, answers, fix proofs, approvals, service, API, score parity)
+      - name: Tests
         run: python -m pytest -q
       - name: Evals against planted faults
         run: python -m sightline eval > /dev/null

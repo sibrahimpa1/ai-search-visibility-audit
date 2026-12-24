@@ -83,9 +83,15 @@ def payload():
     }
 
 
+def embed(data):
+    """JSON that is safe inside a script element, whatever text it carries."""
+    out = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    return out.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
 def build(out=ROOT / "site" / "index.html"):
     html = (WEB / "index.html").read_text()
-    data = json.dumps(tidy(payload()), separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
+    data = embed(tidy(payload()))
     for key, val in (("/*CSS*/", (WEB / "style.css").read_text()), ("/*DATA*/", "window.SIGHT = " + data + ";"),
                      ("/*SCORE*/", (WEB / "score.js").read_text()), ("/*APP*/", (WEB / "app.js").read_text())):
         html = html.replace(key, val)

@@ -1,8 +1,15 @@
 services:
   sightline:
     build: .
-    ports: ["8009:8000"]
-    env_file: [.env]
+    ports: ["127.0.0.1:8009:8000"]
     environment:
-      SIGHTLINE_DB: /app/var/service.db
-    volumes: ["./var:/app/var"]
+      SIGHTLINE_TOKENS: ${SIGHTLINE_TOKENS:-}
+      # Without tokens the API trusts the X-User header. The port above is open to this machine only.
+      SIGHTLINE_DEMO_USERS: ${SIGHTLINE_DEMO_USERS:-1}
+    volumes: ["data:/app/var"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  data:

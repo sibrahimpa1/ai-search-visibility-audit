@@ -1,6 +1,7 @@
-"""SQLite store. One schema file, applied in order; the same SQL runs on Postgres with the
-types noted in schema comments. Records are JSON documents in typed collections, so each product
-keeps its own domain model and still gets history, search by status and a single backup file."""
+"""SQLite store. Records are JSON documents in typed collections, with a version for optimistic
+locking. Every write runs in an immediate transaction, so two processes on one file cannot
+interleave a read and the write that depends on it."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -17,7 +18,7 @@ SCHEMA = [
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL,
         idempotency_key TEXT UNIQUE, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         max_attempts INTEGER NOT NULL DEFAULT 4, run_after REAL NOT NULL, last_error TEXT,
-        result TEXT, created_at REAL NOT NULL, finished_at REAL)""",
+        result TEXT, created_at REAL NOT NULL, finished_at REAL, lease_until REAL)""",
     "CREATE INDEX IF NOT EXISTS jobs_due ON jobs (status, run_after)",
     """CREATE TABLE IF NOT EXISTS audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, actor TEXT NOT NULL, role TEXT,
@@ -36,15 +37,42 @@ class Store:
         self.path, self.clock = path, clock
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
+        self._depth = 0
+        if path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL")
         self.migrate()
 
-    def migrate(self):
+    @contextlib.contextmanager
+    def tx(self):
+        """One write transaction, safe across threads and processes. Nested calls join the outer one."""
         with self.lock:
+            if self._depth == 0:
+                self.db.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._depth -= 1
+                if self._depth == 0:
+                    self.db.execute("ROLLBACK")
+                raise
+            self._depth -= 1
+            if self._depth == 0:
+                self.db.execute("COMMIT")
+
+    def close(self):
+        with self.lock:
+            self.db.close()
+
+    def migrate(self):
+        with self.tx():
             for sql in SCHEMA:
                 self.db.execute(sql)
+            if "lease_until" not in {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN lease_until REAL")
             if not self.db.execute("SELECT 1 FROM schema_version").fetchone():
                 self.db.execute("INSERT INTO schema_version VALUES (?)", (len(SCHEMA),))
 
@@ -55,7 +83,7 @@ class Store:
     # records
     def put(self, collection, id, data, status=None, expect_version=None):
         now = self.clock()
-        with self.lock:
+        with self.tx():
             row = self.db.execute("SELECT version FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
             if row is None:
                 self.db.execute("INSERT INTO records VALUES (?,?,?,?,1,?,?)", (collection, id, status, json.dumps(data), now, now))
@@ -76,6 +104,17 @@ class Store:
             q, a = q + " AND status=?", a + [status]
         rows = self.x(q + " ORDER BY created_at, id LIMIT ?", a + [limit]).fetchall()
         return [dict(json.loads(r["data"]), _status=r["status"], _version=r["version"]) for r in rows]
+
+    def last(self, collection, status=None):
+        """The newest record, however long the history is (list() stops at its limit)."""
+        q, a = "SELECT * FROM records WHERE collection=?", [collection]
+        if status:
+            q, a = q + " AND status=?", a + [status]
+        r = self.x(q + " ORDER BY rowid DESC LIMIT 1", a).fetchone()
+        return None if r is None else dict(json.loads(r["data"]), _status=r["status"], _version=r["version"])
+
+    def total(self, collection):
+        return self.x("SELECT COUNT(*) FROM records WHERE collection=?", (collection,)).fetchone()[0]
 
     def counts(self, collection):
         return {r[0] or "none": r[1] for r in self.x("SELECT status, COUNT(*) FROM records WHERE collection=? GROUP BY status", (collection,))}

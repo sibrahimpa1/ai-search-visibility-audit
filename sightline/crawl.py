@@ -1,11 +1,13 @@
 """The crawler: follows internal links from the home page and the sitemap, records every redirect
 hop, reads robots.txt for each AI crawler, and parses what search engines and AI assistants read
 from a page. It talks to anything with get(url, ua) and head_size(url): FakeWeb in the demo,
-HttpWeb (urllib) for a real site."""
+HttpWeb for a real site."""
+import http.client
 import re
 import urllib.parse
-import urllib.request
 from html.parser import HTMLParser
+
+from .platform import netguard
 
 AI_BOTS = {"chatgpt": "OAI-SearchBot", "chatgpt_training": "GPTBot", "perplexity": "PerplexityBot", "claude": "ClaudeBot",
            "google_aio": "Googlebot"}
@@ -105,11 +107,28 @@ def robots_rules(txt):
     return groups
 
 
+def _matches(rule, path):
+    """robots.txt patterns (RFC 9309): * is any run of characters, a trailing $ anchors the end."""
+    end = rule.endswith("$")
+    parts = (rule[:-1] if end else rule).split("*")
+    if not path.startswith(parts[0]):
+        return False
+    pos = len(parts[0])
+    for i, part in enumerate(parts[1:], 1):
+        if end and i == len(parts) - 1:
+            return len(path) - len(part) >= pos and path.endswith(part)
+        pos = path.find(part, pos)
+        if pos < 0:
+            return False
+        pos += len(part)
+    return pos == len(path) if end else True
+
+
 def allowed(groups, ua, path):
-    rules = groups.get(ua.lower(), groups.get("*", []))
+    """The longest matching rule wins; between equals, allow does."""
     best, verdict = -1, True
-    for allow, rule in rules:
-        if rule and path.startswith(rule) and len(rule) > best:
+    for allow, rule in groups.get(ua.lower(), groups.get("*", [])):
+        if rule and _matches(rule, path) and (len(rule) > best or (len(rule) == best and allow)):
             best, verdict = len(rule), allow
     return verdict
 
@@ -119,36 +138,49 @@ def sitemap_urls(xml):
 
 
 class HttpWeb:
-    """The same interface over real HTTP, for auditing a live site (python -m sightline crawl https://...)."""
+    """The same interface over real HTTP, for auditing a live site (python -m sightline crawl https://...).
+    Requests go through netguard.fetch. A page that cannot be fetched has status 0; it never stops the crawl."""
 
-    def __init__(self, ua="SightlineBot/1.0 (+https://github.com/sibrahimpa1/ai-search-visibility-audit)"):
-        self.ua = ua
+    def __init__(self, ua="SightlineBot/1.0 (+https://github.com/sibrahimpa1/ai-search-visibility-audit)", allow_private=False):
+        self.ua, self.allow_private = ua, allow_private
+
+    def _fetch(self, method, url):
+        return netguard.fetch(method, url, {"User-Agent": self.ua}, allow_private=self.allow_private)
 
     def get(self, url, ua=None):
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *a, **k):
-                return None
-        opener = urllib.request.build_opener(NoRedirect)
-        req = urllib.request.Request(url, headers={"User-Agent": self.ua})
         try:
-            with opener.open(req, timeout=15) as r:
-                return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read(3_000_000).decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            return e.code, {k.lower(): v for k, v in e.headers.items()}, ""
+            st, hd, body = self._fetch("GET", url)
+        except (OSError, ValueError, http.client.HTTPException):
+            return 0, {}, ""
+        m = re.search(r"charset=[\"']?([\w-]+)", hd.get("content-type", ""))
+        try:
+            return st, hd, body.decode(m.group(1) if m else "utf-8", "replace")
+        except LookupError:
+            return st, hd, body.decode("utf-8", "replace")
 
     def head_size(self, url):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers={"User-Agent": self.ua}), timeout=15) as r:
-                return int(r.headers.get("content-length") or 0) or None
-        except Exception:
+            return int(self._fetch("HEAD", url)[1].get("content-length") or 0) or None
+        except (OSError, ValueError, http.client.HTTPException):
             return None
+
+
+MAX_IMAGES = 60
+
+
+def same_site(url, origin):
+    """True for the origin itself and URLs under it, not for https://site.com.other.net."""
+    return url == origin or (url.startswith(origin) and url[len(origin)] in "/?#")
 
 
 def crawl(web, origin, limit=500):
     """Breadth-first crawl. Returns {pages, robots, sitemap, llms_txt}."""
     def norm(href, base):
-        u = urllib.parse.urljoin(base, href).split("#")[0]
-        return u if u.startswith(origin) else None
+        try:
+            u = urllib.parse.urljoin(base, href).split("#")[0]
+        except ValueError:  # e.g. an unclosed bracket in a host
+            return None
+        return u if same_site(u, origin) else None
 
     def path(u):
         return u[len(origin):] or "/"
@@ -156,7 +188,7 @@ def crawl(web, origin, limit=500):
     st, hd, rb = web.get(origin + "/robots.txt")
     groups = robots_rules(rb if st == 200 else "")
     st, hd, sm = web.get(origin + "/sitemap.xml")
-    in_sitemap = [path(u) for u in sitemap_urls(sm if st == 200 else "") if u.startswith(origin)]
+    in_sitemap = [path(u) for u in sitemap_urls(sm if st == 200 else "") if same_site(u, origin)]
     st_llms, _, llms = web.get(origin + "/llms.txt")
 
     pages, inlinks, depth = {}, {}, {"/": 0}
@@ -166,20 +198,31 @@ def crawl(web, origin, limit=500):
         chain, url, hops = [], origin + cur, 0
         status, headers, body = web.get(url)
         while status in (301, 302, 303, 307, 308) and hops < 10:
-            nxt = urllib.parse.urljoin(url, headers.get("location", ""))
-            chain.append({"from": path(url), "to": path(nxt) if nxt.startswith(origin) else nxt, "status": status})
+            try:
+                nxt = urllib.parse.urljoin(url, headers.get("location", ""))
+            except ValueError:
+                break
+            chain.append({"from": path(url), "to": path(nxt) if same_site(nxt, origin) else nxt, "status": status})
+            if not same_site(nxt, origin):  # a redirect to another site is recorded, not followed
+                url, status = nxt, "external"
+                break
             if nxt in [origin + c["from"] for c in chain]:
                 status = "loop"
                 break
             url, hops = nxt, hops + 1
             status, headers, body = web.get(url)
-        rec = {"path": cur, "status": status, "final": path(url) if url.startswith(origin) else url, "chain": chain,
+        rec = {"path": cur, "status": status, "final": path(url) if same_site(url, origin) else url, "chain": chain,
                "depth": depth.get(cur), "in_sitemap": cur in in_sitemap, "html_bytes": len(body.encode())}
         if status == 200 and "html" in headers.get("content-type", "html") and not chain:
             pr = parse(body)
+            tag = headers.get("x-robots-tag", "").lower()
+            if tag and ":" not in tag:  # the header form of the robots meta tag; a per-bot header names its bot first
+                pr["robots"] = ", ".join(x for x in (pr["robots"], tag) if x)
             rec.update(pr)
             img_bytes = 0
             for im in pr["imgs"]:
+                im["bytes"] = 0
+            for im in pr["imgs"][:MAX_IMAGES]:
                 im["bytes"] = web.head_size(urllib.parse.urljoin(url, im["src"] or "")) or 0
                 img_bytes += im["bytes"]
             rec["page_bytes"] = rec["html_bytes"] + img_bytes

@@ -35,7 +35,7 @@ pip install -r requirements.txt && python -m pytest -q
 docker compose up --build                       # the service and its API
 ```
 
-Python 3.9+ with the standard library. The tests also use Node.js, to check that the health score in the page matches Python's. No API key is needed: Claude's drafts are recorded in `sightline/recorded.json`. With `SIGHTLINE_LIVE=1` and `ANTHROPIC_API_KEY`, `sightline/live.py` asks Claude for each draft from the page's own text, and the same checks apply. For real use, the recorded AI answers are replaced by answers collected from each assistant, and shipping uses a WordPress application password (see `.env.example`).
+Python 3.9+ with the standard library. The tests also use Node.js, to check that the health score in the page matches Python's. No API key is needed: Claude's drafts are recorded in `sightline/recorded.json`. With `SIGHTLINE_LIVE=1` and `ANTHROPIC_API_KEY`, `sightline/live.py` asks Claude for each draft from the page's own text, and the same checks apply. For real use, the recorded AI answers are replaced by answers collected from each assistant.
 
 ## The service
 
@@ -45,7 +45,10 @@ The audit is one moment. The service keeps watching (`sightline/service.py`, Fas
 - **Weekly answers.** One job per assistant asks the buyer questions again. Code reads each answer as in the audit, and the result is kept per week, so the team sees when each assistant picks a fix up. A rate limit retries with backoff.
 - **Ship, then verify.** A fix ships only with the approvals it needs, through its own job, with idempotency keys on every WordPress call: a 502 retries and nothing is written twice. A fix whose page changed since the audit goes to the error queue instead of being retried. An hour later a crawl checks that every finding the fix was meant to clear is gone, and a fix that stops holding later raises an alert.
 - **Roles and audit.** SEO lead, web lead, client (read only) and admin. Every action and every refusal is written to a hash-chained audit log. Jobs, errors (retry or drop), settings and structured JSON logs are in the admin view and the API.
-- **Adapters.** The crawler, WordPress, ChatGPT search, Perplexity, Google AI Overviews (through a SERP API), Claude and Slack are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
+- **Adapters.** The crawler, WordPress, ChatGPT search, Perplexity, Google AI Overviews, Claude and Slack are interfaces with a mock behind each one. The live clients are not written: the service runs on the demo site.
+- **Restarts and crashes.** Approvals, shipped fixes and sent WordPress calls are stored, a job whose worker died is claimed again when its lease runs out, and a call that already went through is not repeated.
+- **Hostile sites.** The crawler fetches only http and https, only public addresses, connects to the address it checked, and records a redirect to another site without following it. `--allow-private` is for a site on your own network.
+- **Sign-in.** Bearer tokens, stored as hashes (`python -m sightline token maya`). The server refuses to start without them unless `SIGHTLINE_DEMO_USERS=1`, which trusts the `X-User` header; `docker compose` does that on a port open to your machine only.
 
 The demo month (`demo_run`): the baseline on Thu 3 Dec, approvals (the client is refused, and a robots change cannot ship before the web lead signs it), everything shipped at 15:00 and verified at 16:00. On Mon 7 Dec nothing has moved: the assistants have not re-read the site. On Thu 10 Dec at night a plugin update sets noindex on `/security`; Monday's 06:00 crawl raises the alert, the web lead restores the page and a re-crawl closes it at 09:30, a week before an assistant would have read the broken page. ChatGPT, Perplexity and Claude cite the fixed pages from 14 Dec, Google AI Overviews from 21 Dec.
 
@@ -61,7 +64,8 @@ curl -H "X-User: maya" localhost:8009/api/share
 | `POST /api/tickets/{id}/assign` | SEO lead |
 | `POST /api/crawls`, `/api/answers/poll` | SEO lead, web lead, admin |
 | `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}` | admin |
-| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/health` | everyone (health needs no user) |
+| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/integrations` | SEO lead, web lead, admin |
+| `GET /healthz`, `/readyz`, `/api/health` | no sign-in |
 
 ## How it works
 

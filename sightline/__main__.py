@@ -1,7 +1,10 @@
 import json
 import sys
+import urllib.parse
 
 from . import audit, crawl as C, checks, evals, review as R
+from .platform import netguard
+from .platform.auth import new_token
 
 
 def demo():
@@ -42,13 +45,24 @@ def main(argv):
     elif cmd == "site":
         from . import sitebuild
         print("wrote", sitebuild.build())
+    elif cmd == "token" and len(argv) > 2:
+        token, digest = new_token()
+        print(f"Give {argv[2]} this token (it is not stored anywhere): {token}\nAdd to SIGHTLINE_TOKENS: {argv[2]}:{digest}")
     elif cmd == "crawl" and len(argv) > 2:
-        origin = argv[2].rstrip("/")
-        c = C.crawl(C.HttpWeb(), origin, limit=int(argv[3]) if len(argv) > 3 else 100)
+        args = [a for a in argv[2:] if a != "--allow-private"]
+        u = urllib.parse.urlsplit(args[0])
+        if u.scheme not in ("http", "https") or not u.hostname:
+            sys.exit("give a full address, such as https://your-site.com")
+        web, origin = C.HttpWeb(allow_private="--allow-private" in argv), f"{u.scheme}://{u.netloc}"
+        try:
+            netguard.resolve(u.hostname, u.port or 443, web.allow_private)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Can't crawl {origin}: {e}" + ("; use --allow-private for a site on your own network" if isinstance(e, netguard.Blocked) else ""))
+        c = C.crawl(web, origin, limit=int(args[1]) if len(args) > 1 else 100)
         for g in checks.group(checks.run(c)):
             print(f"[{g['severity']}] {g['title']}: {', '.join(g['paths'][:5])}")
     else:
-        print("usage: python -m sightline [demo|eval|site|crawl https://your-site.com [max pages]]")
+        print("usage: python -m sightline [demo|eval|site|token NAME|crawl https://your-site.com [max pages] [--allow-private]]")
 
 
 if __name__ == "__main__":

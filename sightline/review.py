@@ -75,6 +75,10 @@ class Board:
         p, fx, st = self._who(who), self.fixes[fid], self.state[fid]
         if fx["ticket"]:
             raise ValueError("a ticket is assigned to a person, not approved")
+        if st["shipped"]:
+            raise ValueError("this fix has shipped")
+        if st["rejected"]:
+            raise ValueError("this fix was rejected; reopen it first")
         if p["role"] not in fx["approvals"]:
             raise PermissionError(f"{p['title']} can't approve this change; it needs " + " and ".join(fx["approvals"]))
         if fx.get("draft") and fx["draft"].get("problems") and fx["source"] == "claude":
@@ -89,12 +93,26 @@ class Board:
             raise PermissionError("only the SEO or web lead can reject")
         if len(reason.split()) < 3:
             raise ValueError("say why in a few words")
-        self.state[fid]["rejected"] = {"by": who, "reason": reason}
+        st = self.state[fid]
+        if st["shipped"]:
+            raise ValueError("this fix has shipped; it can't be rejected")
+        st["rejected"], st["approved_by"] = {"by": who, "reason": reason}, {}
         self.log.append(("reject", fid, who))
+
+    def reopen(self, fid, who):
+        """A rejected fix goes back to review. It needs every approval again."""
+        if self._who(who)["role"] not in ("seo", "web"):
+            raise PermissionError("only the SEO or web lead can reopen")
+        if not self.state[fid]["rejected"]:
+            raise ValueError("this fix is not rejected")
+        self.state[fid]["rejected"] = None
+        self.log.append(("reopen", fid, who))
 
     def assign(self, fid, who, to):
         if self._who(who)["role"] != "seo":
             raise PermissionError("the SEO lead assigns tickets")
+        if not str(to).strip():
+            raise ValueError("name the person")
         self.state[fid]["assignee"] = to
         self.log.append(("assign", fid, to))
 

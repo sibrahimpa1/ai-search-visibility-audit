@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import calendar
 import logging
+import re
+import threading
 import time
 
-from . import answers as A, audit as audit_mod, checks, crawl as C
+from . import answers as A, audit as audit_mod, checks, crawl as C, fixes as F
 from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
@@ -34,7 +36,7 @@ USERS = {"maya": {"name": "Maya Chen", "role": "SEO lead"}, "owen": {"name": "Ow
 PERMISSIONS = {
     "crawl.run": ["SEO lead", "Web lead", "Admin"], "fix.approve": ["SEO lead", "Web lead"], "fix.ship": ["SEO lead", "Web lead"],
     "ticket.assign": ["SEO lead"], "errors.manage": ["Admin"], "settings.edit": ["Admin"],
-    "read": ["SEO lead", "Web lead", "Client", "Admin"],
+    "read": ["SEO lead", "Web lead", "Client", "Admin"], "ops.read": ["SEO lead", "Web lead", "Admin"],
 }
 DEFAULT_SETTINGS = {"crawl_weekday": "Mon", "crawl_hour": 6, "poll_hour": 12, "verify_after_min": 60,
                     "alert_channel": "#seo-alerts", "alert_rules": ["noindex", "blocked_ai_crawler", "redirect_chain", "broken_link", "js_only"]}
@@ -55,26 +57,62 @@ def day(ts):
     return f"{t.tm_mday} {time.strftime('%b', t)}"
 
 
+def iso(ts):
+    return time.strftime("%Y-%m-%d", time.gmtime(ts))
+
+
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _whole(lo, hi):
+    def check(v):
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ValueError(f"must be a whole number from {lo} to {hi}")
+    return check
+
+
+def _one_of(allowed):
+    def check(v):
+        if v not in allowed:
+            raise ValueError("must be one of " + ", ".join(allowed))
+    return check
+
+
+def _channel(v):
+    if not isinstance(v, str) or not re.fullmatch(r"#[a-z0-9_-]{1,79}", v):
+        raise ValueError("must be a channel name such as #seo-alerts")
+
+
+def _rules(v):
+    if not isinstance(v, list) or not v or not all(isinstance(r, str) and r in checks.RULES for r in v):
+        raise ValueError("must be a list of known rules")
+
+
+VALID = {"crawl_weekday": _one_of(WEEKDAYS), "crawl_hour": _whole(0, 23), "poll_hour": _whole(0, 23),
+         "verify_after_min": _whole(5, 1440), "alert_channel": _channel, "alert_rules": _rules}
+
+
 def fp(f):
     return f"{f['rule']}:{f['path']}"
 
 
 class WordPressOut:
     """Board ships through this: every REST call goes through the WordPress adapter first, so a
-    timeout fails the job before anything is recorded, and the idempotency key makes the retry
-    skip the calls that already went through."""
+    timeout fails the job before anything is recorded. Each call that went through is stored, so a
+    retry skips it, also after a restart in the middle of a fix."""
 
-    def __init__(self, adapter, inner):
-        self.adapter, self.inner = adapter, inner
+    def __init__(self, adapter, inner, store):
+        self.adapter, self.inner, self.s = adapter, inner, store
 
     @property
     def calls(self):
         return self.inner.calls
 
     def send(self, method, endpoint, body, key):
-        if key in self.inner.keys:
+        if key in self.inner.keys or self.s.get("wp_call", key):
             return {"status": "duplicate", "key": key}
         self.adapter.call("request", method=method, endpoint=endpoint, key=key)
+        self.s.put("wp_call", key, {"method": method, "endpoint": endpoint})
         return self.inner.send(method, endpoint, body, key)
 
 
@@ -83,13 +121,14 @@ class Service:
         self.s = store or Store()
         self.audit = Audit(self.s)
         self.jobs = Jobs(self.s, self.audit, base_delay=300)
+        self.mutex = threading.RLock()  # guards the review board and the site copy, shared by the API and the worker
         self.roles = Roles(USERS, PERMISSIONS)
         self.web = web or FakeWeb()
         self.base = base or audit_mod.run(self.web.copy())
         self.board = Board(self.web, self.base["fixes"])
         self.fixes = {f["id"]: f for f in self.base["fixes"]}
         self.adapters = adapters or {k: Mock(k) for k in ENV}
-        self.board.wp = WordPressOut(self.adapters["WordPress"], self.board.wp)
+        self.board.wp = WordPressOut(self.adapters["WordPress"], self.board.wp, self.s)
         self.site_versions = [(self.s.clock(), self.web.copy(), "as audited")]
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
@@ -98,6 +137,22 @@ class Service:
         self.jobs.handler("answers.poll")(lambda p, j: self._poll(p))
         self.jobs.handler("fix.ship")(lambda p, j: self._ship(p))
         self.jobs.handler("notify")(lambda p, j: self.adapters["Slack"].call("send", channel=self.s.setting("alert_channel"), text=p["text"]))
+        self._restore()
+
+    def _restore(self):
+        """After a restart: approvals, rejections and what has shipped come back from the store."""
+        for r in self.s.list("review"):
+            if r["id"] in self.board.state:
+                self.board.state[r["id"]].update({k: v for k, v in r.items() if k != "id" and not k.startswith("_")})
+        for sh in sorted(self.s.list("shipped"), key=lambda x: x["ts"]):
+            if sh["id"] in self.fixes:
+                self.board.state[sh["id"]]["shipped"] = True
+                if F.still_applies(self.web, self.fixes[sh["id"]]):
+                    F.apply(self.web, self.fixes[sh["id"]])
+                    self.site_versions.append((sh["ts"], self.web.copy(), f"{sh['id']} shipped"))
+
+    def _save(self, fid):
+        self.s.put("review", fid, dict(self.board.state[fid], id=fid))
 
     def _require(self, user, perm):
         try:
@@ -106,12 +161,20 @@ class Service:
             self.audit.record(user, "refused", perm, {"why": str(e)}, USERS.get(user, {}).get("role"))
             raise
 
+    def allow(self, user, perm):
+        """The check for anything the API does without a service method of its own."""
+        return self._require(user, perm)
+
     def _refuse(self, user, perm, why):
         self.audit.record(user, "refused", perm, {"why": why}, USERS[user]["role"])
         raise Forbidden(why)
 
     def notify(self, text, key):
         self.jobs.enqueue("notify", {"text": text}, key=key)
+
+    def _site(self):
+        with self.mutex:
+            return self.web.copy()
 
     def site_changed(self, why):
         """Every change to the live site is versioned, so a crawl or an answer can be traced to it."""
@@ -122,7 +185,11 @@ class Service:
         if user is not None:  # None is the scheduler
             self._require(user, "crawl.run")
         now = self.s.clock()
-        key = f"crawl:{reason}:{day(now)}" if reason in ("weekly", "baseline") else f"crawl:{reason}:{int(now)}"
+        if reason not in ("weekly", "baseline"):  # a second click while one waits is the same crawl
+            waiting = self.jobs.pending("crawl.run", reason=reason)
+            if waiting:
+                return {"id": waiting["id"], "status": waiting["status"], "duplicate": True}
+        key = f"crawl:{reason}:{iso(now)}" if reason in ("weekly", "baseline") else f"crawl:{reason}:{int(now)}"
         r = self.jobs.enqueue("crawl.run", {"reason": reason, "by": user}, key=key)
         if not r["duplicate"]:
             self.audit.record(user or "scheduler", "crawl.queued", key, {"reason": reason}, USERS.get(user, {}).get("role"))
@@ -130,15 +197,15 @@ class Service:
 
     def _crawl(self, p):
         now = self.s.clock()
-        c = C.crawl(self.web, ORIGIN)
+        c = C.crawl(self._site(), ORIGIN)
         self.adapters["Site crawler"].call("crawl", origin=ORIGIN, pages=len(c["pages"]))
         found = checks.run(c)
-        prev = (self.s.list("crawl") or [None])[-1]
+        prev = self.s.last("crawl")
         before = set(prev["fingerprints"]) if prev else {fp(f) for f in self.base["findings"]}
         now_fp = {fp(f): f for f in found}
         new = [now_fp[k] for k in sorted(set(now_fp) - before)]
         gone = sorted(before - set(now_fp))
-        cid = f"C-{len(self.s.list('crawl')) + 1:02d}"
+        cid = f"C-{self.s.total('crawl') + 1:02d}"
         rec = {"id": cid, "at": fmt(now), "ts": now, "reason": p["reason"], "by": p.get("by"), "pages": len(c["pages"]),
                "health": checks.health(found), "fingerprints": sorted(now_fp), "new": new, "gone": gone,
                "site_version": len(self.site_versions)}
@@ -178,7 +245,7 @@ class Service:
         if user is not None:
             self._require(user, "crawl.run")
         d = day(self.s.clock())
-        return [self.jobs.enqueue("answers.poll", {"engine": e, "week": d}, key=f"poll:{e}:{d}")["id"] for e in (engines or A.ENGINES)]
+        return [self.jobs.enqueue("answers.poll", {"engine": e, "week": d}, key=f"poll:{e}:{iso(self.s.clock())}")["id"] for e in (engines or A.ENGINES)]
 
     def last_cells(self):
         latest = {}
@@ -195,7 +262,7 @@ class Service:
         for q in A.QUESTIONS:
             r = api.call("ask", question=q["text"], qid=q["id"], engine=eng)
             answers[(q["id"], eng)] = (r["text"], r["citations"])
-        c = C.crawl(self.web, ORIGIN)
+        c = C.crawl(self._site(), ORIGIN)
         cells = [x for x in A.analyse(c, checks.run(c), answers) if x["engine"] == eng]
         prev = {x["q"]: x["status"] for x in self.last_cells() if x["engine"] == eng}
         rid = f"{eng}:{p['week']}"
@@ -210,7 +277,9 @@ class Service:
     def approve(self, user, fid):
         self._require(user, "fix.approve")
         try:
-            ready = self.board.approve(fid, user)
+            with self.mutex:
+                ready = self.board.approve(fid, user)
+                self._save(fid)
         except PermissionError as e:
             self._refuse(user, "fix.approve", str(e))
         self.audit.record(user, "fix.approved", fid, {"ready": ready}, USERS[user]["role"])
@@ -218,14 +287,27 @@ class Service:
 
     def reject(self, user, fid, reason):
         self._require(user, "fix.approve")
-        self.board.reject(fid, user, reason)
+        with self.mutex:
+            if self.jobs.pending("fix.ship", fix=fid):
+                raise ValueError("this fix is being shipped")
+            self.board.reject(fid, user, reason)
+            self._save(fid)
         self.audit.record(user, "fix.rejected", fid, {"why": reason}, USERS[user]["role"])
+
+    def reopen(self, user, fid):
+        self._require(user, "fix.approve")
+        with self.mutex:
+            self.board.reopen(fid, user)
+            self._save(fid)
+        self.audit.record(user, "fix.reopened", fid, {}, USERS[user]["role"])
 
     def assign(self, user, fid, to):
         self._require(user, "ticket.assign")
         if not self.fixes[fid]["ticket"]:
             raise ValueError("only tickets are assigned; fixes are approved")
-        self.board.assign(fid, user, to)
+        with self.mutex:
+            self.board.assign(fid, user, to)
+            self._save(fid)
         self.audit.record(user, "ticket.assigned", fid, {"to": to}, USERS[user]["role"])
 
     def ship(self, user, fid):
@@ -236,6 +318,9 @@ class Service:
             self._refuse(user, "fix.ship", "not approved yet: needs the " + " and ".join({"seo": "SEO lead", "web": "web lead"}[m] for m in missing)
                          if missing else "this fix can't ship")
         r = self.jobs.enqueue("fix.ship", {"fix": fid, "by": user}, key=f"ship:{fid}")
+        if r["duplicate"] and r["status"] == "dead":  # it failed for good last time; a new click is a new try
+            self.jobs.retry(r["id"], user)
+            r["status"] = "queued"
         if not r["duplicate"]:
             self.audit.record(user, "fix.ship_queued", fid, {"job": r["id"]}, USERS[user]["role"])
         return r
@@ -243,21 +328,26 @@ class Service:
     def _ship(self, p):
         fid = p["fix"]
         try:
-            res = self.board.ship(fid, p["by"])
-        except ValueError as e:  # the page changed since the audit: retrying will not help
+            with self.mutex:
+                res = self.board.ship(fid, p["by"])
+                self._save(fid)
+        except (ValueError, PermissionError) as e:  # the page changed, or the approval was withdrawn: retrying will not help
             raise Permanent(str(e))
-        if res["status"] == "already shipped":
+        if res["status"] == "already shipped" and self.s.get("shipped", fid):
             return res
+        calls = len(res.get("calls", ()))
         now = self.s.clock()
         self.site_changed(f"{fid} shipped by {USERS[p['by']]['name']}")
         fx = self.fixes[fid]
         self.s.put("shipped", fid, {"id": fid, "title": fx["title"], "by": p["by"], "at": fmt(now), "ts": now,
-                                    "resolves": [f"{r}:{pa}" for r, pa in fx["resolves"]], "calls": len(res["calls"]),
+                                    "resolves": [f"{r}:{pa}" for r, pa in fx["resolves"]], "calls": calls,
                                     "verified_by": None}, status="verifying")
-        self.audit.record(p["by"], "fix.shipped", fid, {"calls": len(res["calls"])}, USERS[p["by"]]["role"])
+        self.audit.record(p["by"], "fix.shipped", fid, {"calls": calls}, USERS[p["by"]]["role"])
         after = 60 * self.s.setting("verify_after_min")
-        self.jobs.enqueue("crawl.run", {"reason": "verify", "by": None}, key=f"crawl:verify:{int(now // 3600)}", delay=after)
-        return {"fix": fid, "calls": len(res["calls"])}
+        waiting = self.jobs.pending("crawl.run", reason="verify")  # one crawl verifies everything shipped well before it
+        if not waiting or waiting["status"] != "queued" or waiting["run_after"] < now + after / 2:
+            self.jobs.enqueue("crawl.run", {"reason": "verify", "by": None}, key=f"crawl:verify:{fid}:{int(now)}", delay=after)
+        return {"fix": fid, "calls": calls}
 
     # ---------------------------------------------------------------- admin
     def error_action(self, user, job_id, what):
@@ -268,9 +358,23 @@ class Service:
         self._require(user, "settings.edit")
         if k not in DEFAULT_SETTINGS:
             raise KeyError(k)
+        try:
+            VALID[k](v)
+        except ValueError as e:
+            raise ValueError(f"{k} {e}")
         old = self.s.setting(k)
         self.s.set_setting(k, v)
         self.audit.record(user, "setting.changed", f"setting:{k}", {"from": old, "to": v}, USERS[user]["role"])
+
+    def tick(self):
+        """The schedule. Called every few seconds by the worker; the date in each key makes it once a day."""
+        t = time.gmtime(self.s.clock())
+        if WEEKDAYS[t.tm_wday] != self.s.setting("crawl_weekday"):
+            return
+        if t.tm_hour >= self.s.setting("crawl_hour"):
+            self.run_crawl(None, "weekly")
+        if t.tm_hour >= self.s.setting("poll_hour"):
+            self.poll_answers(None)
 
     def integrations(self):
         return [dict(a.status(), env=ENV[k]) for k, a in self.adapters.items()]
@@ -298,13 +402,13 @@ class Assistants:
     it, LAG days ago. An answer comes back once every cause the audit named is gone from that copy
     of the site, and is lost again if a page it relies on breaks."""
 
-    def __init__(self, svc, clock):
-        self.svc, self.clock, self.cache = svc, clock, {}
+    def __init__(self, svc):
+        self.svc, self.cache = svc, {}
         self.base = {(c["q"], c["engine"]): c for c in svc.base["cells"]}
         self.base_keys = {fp(f) for f in svc.base["findings"]}
 
     def seen(self, eng):
-        cutoff = self.clock[0] - LAG[eng] * 86400
+        cutoff = self.svc.s.clock() - LAG[eng] * 86400
         versions = [v for v in self.svc.site_versions if v[0] <= cutoff] or self.svc.site_versions[:1]
         web = versions[-1][1]
         if id(web) not in self.cache:
@@ -332,6 +436,15 @@ class Assistants:
         return {"text": text, "citations": cites}
 
 
+def demo_service(store):
+    """The service on the demo site, with stand-ins for WordPress, Slack and the assistants."""
+    svc = Service(FakeWeb(), store, {k: Mock(k) for k in ENV})
+    bots = Assistants(svc)
+    for name in ENGINE_ADAPTER.values():
+        svc.adapters[name].responses["ask"] = bots.ask
+    return svc
+
+
 def demo_run():
     """Four weeks on the demo site with a fake clock.
 
@@ -346,12 +459,8 @@ def demo_run():
     from .platform import logs
     logs.setup()
     clock = [float(T0)]
-    web = FakeWeb()
-    adapters = {k: Mock(k) for k in ENV}
-    svc = Service(web, Store(clock=lambda: clock[0]), adapters)
-    bots = Assistants(svc, clock)
-    for e, name in ENGINE_ADAPTER.items():
-        adapters[name].responses["ask"] = bots.ask
+    svc = demo_service(Store(clock=lambda: clock[0]))
+    web, adapters = svc.web, svc.adapters
     svc.site_versions[0] = (T0 - 30 * 86400, svc.site_versions[0][1], "as audited")
 
     def attempt(fn, *a):

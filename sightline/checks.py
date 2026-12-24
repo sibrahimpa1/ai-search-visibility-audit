@@ -55,12 +55,19 @@ def schema_problems(raw):
         data = json.loads(raw)
     except ValueError as e:
         return [f"not valid JSON ({e.msg} at character {e.pos})"]
-    out = []
+    except RecursionError:
+        return ["nested too deeply to read"]
+    items = []
     for item in (data if isinstance(data, list) else [data]):
-        t = item.get("@type") if isinstance(item, dict) else None
-        for k in REQUIRED.get(t, []):
-            if k not in item:
-                out.append(f"{t} is missing {k}")
+        graph = item.get("@graph") if isinstance(item, dict) else None
+        items += graph if isinstance(graph, list) else [item]
+    out = []
+    for item in (i for i in items if isinstance(i, dict)):
+        types = item.get("@type")
+        for t in (types if isinstance(types, list) else [types]):
+            for k in REQUIRED.get(t, []) if isinstance(t, str) else []:
+                if k not in item:
+                    out.append(f"{t} is missing {k}")
     return out
 
 
@@ -99,7 +106,7 @@ def run(c):
             continue
         if st != 200:
             if r.get("inlinks"):
-                add("broken_link", path, f"returns {st}; linked from {len(r['inlinks'])} page(s): " + ", ".join(r["inlinks"][:4]) +
+                add("broken_link", path, ("doesn't answer" if st == 0 else f"returns {st}") + f"; linked from {len(r['inlinks'])} page(s): " + ", ".join(r["inlinks"][:4]) +
                     (" …" if len(r["inlinks"]) > 4 else ""))
             if r.get("in_sitemap"):
                 add("sitemap_entry", path, f"listed in sitemap.xml but returns {st}")
