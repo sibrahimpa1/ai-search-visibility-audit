@@ -4,7 +4,7 @@ Sightline tracks how ChatGPT search, Perplexity, Google AI Overviews and Claude 
 
 **[Live demo](https://sibrahimpa1.github.io/ai-search-visibility-audit/)**. The company, Tallyworks, is made up, and so are its competitors and the answers. Ship something, then use "Run 28 Dec" to see what the assistants say a week later.
 
-![Every question for every assistant, compared between two weeks](docs/screenshots/answers.png)
+![Share of correct answers per assistant, what needs a person, and the best next step](docs/screenshots/overview.png)
 
 ## What it does
 
@@ -19,7 +19,7 @@ Sightline tracks how ChatGPT search, Perplexity, Google AI Overviews and Claude 
 | | |
 |---|---|
 | ![The plan for twelve hours, and one fix](docs/screenshots/fixes.png) | ![An experiment that worked](docs/screenshots/experiments.png) |
-| ![A review page with outdated facts](docs/screenshots/sources.png) | |
+| ![Every question for every assistant, compared between two weeks](docs/screenshots/answers.png) | ![A review page with outdated facts](docs/screenshots/sources.png) |
 
 ## Run it
 
@@ -68,4 +68,4 @@ Python 3.9 or later; the core uses only the standard library. The parity tests a
 - Demand per question and hours per fix are estimates you enter or accept, and the plan is only as good as they are.
 - One worker process and SQLite. The buyer questions and facts are defined in code.
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The page uses the Figtree font (OFL) and Lucide icons (ISC); their licences are in `web/fonts/`.

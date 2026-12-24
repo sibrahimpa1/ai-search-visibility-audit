@@ -1,4 +1,4 @@
-"""Builds site/index.html: one self-contained page (inline CSS and JS, no CDN) from ten weeks run on
+"""Builds site/index.html: one self-contained page (inline CSS, JS and font, no CDN) from ten weeks run on
 the real service (story.py). From there the page carries on by itself with web/engine.js, which
 tests/test_parity.py keeps equal to the Python rules."""
 import base64
@@ -152,8 +152,10 @@ def build(out=ROOT / "site" / "index.html"):
     scripts = ["window.SIGHT = " + embed(payload()) + ";"] + [(WEB / f).read_text() for f in SCRIPTS]
     # only these scripts may run, whatever text ends up on the page
     allowed = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(x.encode()).digest()).decode() + "'" for x in scripts)
-    policy = f"default-src 'none'; script-src {allowed}; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
-    for k, val in (("/*CSS*/", (WEB / "style.css").read_text()), ("%POLICY%", policy), ("<!--SCRIPTS-->", "\n".join(f"<script>{x}</script>" for x in scripts))):
+    policy = f"default-src 'none'; script-src {allowed}; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+    font = base64.b64encode((WEB / "fonts" / "figtree.woff2").read_bytes()).decode()
+    face = f'@font-face{{font-family:"Figtree";src:url(data:font/woff2;base64,{font}) format("woff2");font-weight:300 900}}'
+    for k, val in (("/*FONT*/", face), ("/*CSS*/", (WEB / "style.css").read_text()), ("%POLICY%", policy), ("<!--SCRIPTS-->", "\n".join(f"<script>{x}</script>" for x in scripts))):
         page = page.replace(k, val, 1)
     assert not re.search(r"<script[^>]+src=|<link[^>]+href=\"http", page), "the demo page must be self-contained"
     Path(out).parent.mkdir(exist_ok=True)
