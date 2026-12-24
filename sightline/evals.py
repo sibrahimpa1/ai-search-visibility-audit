@@ -1,6 +1,6 @@
 """Evals: the audit against the planted truth, the AI answer checks against planted wrong facts,
 the draft checks against planted bad drafts, real changes against quiet weeks, and the workflow guardrails."""
-from . import answers as A, audit, experiments as X, fixes as F, panel as P, review as R
+from . import answers as A, audit, experiments as X, fixes as F, forecast as FC, panel as P, review as R
 from .site import CONTROL, FakeWeb, PLANTED
 
 
@@ -15,6 +15,28 @@ def quiet(name, weeks, change=None):
         c: (sum(i in good[c[0]] for i in P.draw(*c, f"{name}-{w}", 20, "lost" if c in cells and w < start else "won")), 20) for c in P.CELLS}} for w in range(weeks)]
 
 
+def forecasts(histories=12, weeks=11):
+    """How many graded forecasts landed, over histories in which fixes ship at random weeks. Returns (landed, made)."""
+    lost, landed, made = ("q1", "q4", "q5", "q7"), 0, 0
+    bases = {c: [f"thin_content:{P.TARGET[c[0]]}"] if c[0] in lost else [] for c in P.CELLS}
+    keys = frozenset(k for ks in bases.values() for k in ks)
+    good = {q: {i for i, x in enumerate(b["entries"]) if x["good"]} for q, b in P.BOOK.items()}
+    for h in range(histories):
+        rand, site, rows = P.rng(f"forecast|{h}"), [(0.0, keys)], []
+        for w in range(1, weeks):
+            if rand() < 0.35:
+                site.append((w * 7 * DAY + 3600, site[-1][1] - {f"thin_content:{P.TARGET[lost[int(rand() * 4)]]}"}))
+        for w in range(weeks):
+            ts, cells = w * 7 * DAY, {}
+            for q, e in P.CELLS:
+                state = P.state({"q": q}, bases[(q, e)], P.open_at(site, ts - P.LAG[e] * DAY), keys, ())
+                cells[(q, e)] = (sum(i in good[q] for i in P.draw(q, e, f"forecast{h}-{w}", 20, state)), 20)
+            rows.append({"iso": f"{h}-{w}", "ts": ts, "cells": cells})
+        r = FC.record(rows, site, bases, keys, ())
+        landed, made = landed + r["landed"], made + r["made"]
+    return landed, made
+
+
 def signal():
     """Does the measuring hold up: alarms in quiet weeks, planted changes, and experiments with and without an effect."""
     weeks = quiet("eval", 40)
@@ -27,10 +49,11 @@ def signal():
     x = {"id": "E-eval", "keys": [f"missing_description:{page}"], "started": 4 * 7 * DAY + 1, "decide": 8 * 7 * DAY, "ended": None, "treated": treated}
     effect = [X.analyse(dict(x, id=f"E-{s}"), quiet(f"real{s}", 9, (treated, 5)), site, bases)["verdict"] for s in range(10)]
     none = [X.analyse(dict(x, id=f"E-{s}"), quiet(f"null{s}", 9), site, bases)["verdict"] for s in range(20)]
-    n = len(moved)
+    n, (landed, made) = len(moved), forecasts()
     return [{"case": f"Quiet weeks that raise an alarm: {alarms} of {n} (a 20-point rule: {plain} of {n})", "ok": alarms <= 0.15 * n},
             {"case": f"Experiments with a real effect found: {effect.count('worked')} of 10", "ok": effect.count("worked") >= 9},
-            {"case": f"Experiments with no effect that claim one: {20 - none.count('no effect')} of 20", "ok": none.count("no effect") >= 17}]
+            {"case": f"Experiments with no effect that claim one: {20 - none.count('no effect')} of 20", "ok": none.count("no effect") >= 17},
+            {"case": f"Forecasts that landed in their 95% range: {landed} of {made}", "ok": landed >= 0.92 * made}]
 
 
 def run():

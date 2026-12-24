@@ -67,6 +67,10 @@ def test_the_browser_engine_is_the_python_engine():
         "designs": [PL.clears(svc.fixes[f]) for f in ("F-title-invoice-template", "F-retire-pricing-2023", "F-hreflang")],
         "experiments": [{k: ([cell(c) for c in x[k]] if k == "treated" else x[k]) for k in ("id", "keys", "treated", "started", "decide", "ended")} for x in svc.experiments()],
     }
+    budgets = [None, 1, 12, 400]
+    for b in budgets:
+        fixes = svc.forecast(b)["fixes"]
+        given.setdefault("forecasts", []).append([{"ts": now + (PL.TICKET_DAYS * 86400 if svc.fixes[i]["ticket"] else 0), "clears": PL.clears(svc.fixes[i])} for i in fixes])
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(given, f)
     got = json.loads(subprocess.run(["node", str(ROOT / "tests" / "engine_parity.js"), f.name], capture_output=True, text=True, check=True).stdout)
@@ -107,6 +111,9 @@ def test_the_browser_engine_is_the_python_engine():
         _close({k: v for k, v in g.items() if k not in ("cells", "excluded")}, {k: v for k, v in want.items() if k not in ("cells", "excluded")})
         assert [(c["cell"], c["before"], c["after"]) for c in g["cells"]] == [(cell((c["q"], c["engine"])), c["before"], c["after"]) for c in want["cells"]]
         assert [(c["cell"], c["why"]) for c in g["excluded"]] == [(cell((c["q"], c["engine"])), c["why"]) for c in want["excluded"]]
+    for b, g in zip(budgets, got["forecasts"]):
+        _close(g, [{k: v for k, v in w.items() if k != "iso"} for w in svc.forecast(b)["weeks"]])
+    _close(got["record"], svc.forecast()["record"])
 
 
 CARRY_ON = """

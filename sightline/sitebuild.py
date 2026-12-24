@@ -40,7 +40,7 @@ def engine_data(svc):
                  **{k: v for k, v in A.judge(x["text"], x["citations"], set()).items() if k in ("ours", "mentioned", "competitors")}) for x in b["entries"]]}
     return {"cells": [key(c) for c in P.CELLS], "engines": list(A.ENGINES), "target": P.TARGET, "bases": {key(c): svc.bases[c] for c in P.CELLS},
             "base_keys": sorted(svc.base_keys), "high": sorted(r for r, v in checks.RULES.items() if v[0] == "high"), "lag": P.LAG, "wobble": P.WOBBLE,
-            "rate": P.BASE, "book": book, "asks": svc.s.setting("demand"), "mix": PL.MIX, "facts": svc.facts(),
+            "rate": P.BASE, "ticket_days": PL.TICKET_DAYS, "book": book, "asks": svc.s.setting("demand"), "mix": PL.MIX, "facts": svc.facts(),
             "weight": {r: checks.SEV_WEIGHT[v[0]] for r, v in checks.RULES.items()}}
 
 

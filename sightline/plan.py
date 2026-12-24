@@ -9,6 +9,7 @@ HOURS = {"robots": 0.5, "redirect": 0.5, "indexing": 0.5, "sitemap": 0.25, "meta
 BY_FIX = {"F-hero-features": 2.0, "F-tag-template": 1.5, "T-compare": 10.0, "T-ssr-features-expenses": 16.0, "T-content-integrations-xero": 6.0}
 MIX = {"chatgpt": 0.45, "perplexity": 0.10, "google_aio": 0.35, "claude": 0.10}  # where buyers ask; set by the client
 MAX_GROUPS = 16
+TICKET_DAYS = 5  # from picking a ticket up to its change being live
 
 
 def hours(fx):

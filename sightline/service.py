@@ -28,7 +28,7 @@ import time
 
 from datetime import date
 
-from . import answers as A, audit as audit_mod, checks, crawl as C, experiments as X, facts as R, fixes as F, panel as P, plan as PL, sources as SRC
+from . import answers as A, audit as audit_mod, checks, crawl as C, experiments as X, facts as R, fixes as F, forecast as FC, panel as P, plan as PL, sources as SRC
 from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
@@ -491,6 +491,18 @@ class Service:
         settled = {c: (causes[c] or P.relevant(*c, self.bases[c], P.open_at(self.site_log(), weeks[-1]["ts"] - P.LAG[c[1]] * 86400)) & set(self.bases[c])) for c in P.CELLS}
         r = PL.best(rates, causes, PL.clean_rates(rates, settled), self.open_fixes(), budget, asks=self.s.setting("demand"), locked=self.locked())
         return dict(r, now=PL.correct_a_month(rates, self.s.setting("demand")), locked=sorted(self.locked()))
+
+    def forecast(self, budget=None):
+        """The next four weeks for each assistant if nothing changes or, given hours, if the plan ships
+        today, with how often earlier forecasts landed."""
+        weeks, site = self.weeks(), self.site_log()
+        if not weeks:
+            raise ValueError("there are no answers yet")
+        fixes = [f for s in self.plan(budget)["steps"] for f in s["fixes"]] if budget is not None else []
+        now, high = self.s.clock(), {r for r, v in checks.RULES.items() if v[0] == "high"}
+        known = (weeks, site, self.bases, self.base_keys, high)
+        changes = [(now + (PL.TICKET_DAYS * 86400 if self.fixes[f]["ticket"] else 0), PL.clears(self.fixes[f])) for f in fixes]
+        return {"fixes": fixes, "weeks": [dict(w, iso=iso(w["ts"])) for w in FC.ahead(*known, changes)], "record": FC.record(*known)}
 
     # ---------------------------------------------------------------- experiments
     def experiments(self):

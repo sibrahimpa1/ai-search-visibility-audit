@@ -297,7 +297,56 @@ var ENGINE = (function () {
         out.p <= 0.05 && (out.low > 0 || out.high < 0) ? (out.effect > 0 ? "worked" : "hurt") : "no effect";
       return out;
     }
-    return {draw: draw, stateOf: stateOf, relevant: relevant, openAt: openAt, spreads: spreads, movement: movement, cleanRates: cleanRates, openCauses: openCauses,
+    /* ---------- forecast (sightline/forecast.py) ---------- */
+    function ahead(weeks, site, changes, n) {
+      var log = site.slice(), last = weeks[weeks.length - 1], phi = spreads(weeks, site), sigs = {}, healthy = {}, out = [];
+      changes.slice().sort(function (a, b) { return a.ts - b.ts; }).forEach(function (c) { log.push({ts: c.ts, keys: log[log.length - 1].keys.filter(function (k) { return !has(c.clears, k); })}); });
+      function broken(s) { return s.some(function (k) { return !has(P.base_keys, k) && has(P.high, rule(k)); }); }
+      function lost(c, s) { return s.some(function (k) { return has(P.bases[c], k); }); }
+      function where(c, fn) { var ix = []; sigs[c].forEach(function (s, i) { if (fn(s)) ix.push(i); }); return ix.slice(-4); }
+      function pool(c, ix) { return [0, 1].map(function (y) { return add(ix.map(function (i) { return weeks[i].cells[c][y]; })); }); }
+      CELLS.forEach(function (c) { sigs[c] = weeks.map(function (w) { return relevant(c, openAt(site, w.ts - P.lag[eOf[c]] * DAY)); }); });
+      P.engines.forEach(function (e) {
+        var k = 15, m = 20;
+        CELLS.forEach(function (c) { if (eOf[c] === e) { var x = pool(c, where(c, function (s) { return !lost(c, s) && !broken(s); })); k += x[0]; m += x[1]; } });
+        healthy[e] = [k / m, m];
+      });
+      function band(cs) { var p = add(cs.map(function (c) { return c[0]; })) / cs.length, half = 1.96 * Math.sqrt(add(cs.map(function (c) { return c[1]; }))) / cs.length; return {p: p, low: Math.max(0, p - half), high: Math.min(1, p + half)}; }
+      for (var w = 1; w <= (n || 4); w++) {
+        var ts = last.ts + 7 * w * DAY, cells = {}, engines = {};
+        CELLS.forEach(function (c) {
+          var e = eOf[c], sg = relevant(c, openAt(log, ts - P.lag[e] * DAY)), id = sg.join("\n"), same = where(c, function (s) { return s.join("\n") === id; }), own = 0, p, m, x;
+          if (!same.length && lost(c, sg)) same = where(c, function (s) { return lost(c, s); });
+          if (same.length) { x = pool(c, same); if (!lost(c, sg) && !broken(sg)) { x[0] += 20 * healthy[e][0]; x[1] += 20; } p = x[0] / x[1]; m = x[1]; }
+          else if (lost(c, sg)) { p = 0.05; m = 20; }
+          else if (broken(sg)) { p = 0; m = 20; }
+          else { p = healthy[e][0]; m = healthy[e][1]; own = 0.1 * 0.1; }
+          var v = (p * m + 1) / (m + 2);
+          cells[c] = [p, v * (1 - v) * phi[e] * (1 / last.cells[c][1] + 1 / m) + own];
+        });
+        P.engines.forEach(function (e) { engines[e] = band(CELLS.filter(function (c) { return eOf[c] === e; }).map(function (c) { return cells[c]; })); });
+        out.push({ts: ts, engines: engines, all: band(CELLS.map(function (c) { return cells[c]; }))});
+      }
+      return out;
+    }
+    function share(week, engine) { var cs = CELLS.filter(function (c) { return !engine || eOf[c] === engine; }).map(function (c) { return week.cells[c]; }); return add(cs.map(function (c) { return c[0]; })) / add(cs.map(function (c) { return c[1]; })); }
+    function record(weeks, site) {
+      var out = {made: 0, landed: 0, overtaken: 0, by_week: [[0, 0], [0, 0], [0, 0], [0, 0]], last: null}, end = weeks.length - 1;
+      for (var i = Math.max(3, end - 12); i < end; i++) {
+        var known = site.filter(function (s) { return s.ts <= weeks[i].ts; });
+        ahead(weeks.slice(0, i + 1), known, [], Math.min(4, end - i)).forEach(function (f, h) {
+          var real = weeks[i + 1 + h];
+          P.engines.forEach(function (e) {
+            if (CELLS.some(function (c) { return eOf[c] === e && sig(c, known, real.ts) !== sig(c, site, real.ts); })) { out.overtaken++; return; }
+            var got = share(real, e), hit = f.engines[e].low <= got && got <= f.engines[e].high ? 1 : 0;
+            out.made++; out.landed += hit; out.by_week[h][0] += hit; out.by_week[h][1]++;
+          });
+          if (i === end - 1) out.last = {p: f.all.p, low: f.all.low, high: f.all.high, real: share(real)};
+        });
+      }
+      return out;
+    }
+    return {ahead: ahead, record: record, draw: draw, stateOf: stateOf, relevant: relevant, openAt: openAt, spreads: spreads, movement: movement, cleanRates: cleanRates, openCauses: openCauses,
       best: best, correctAMonth: correctAMonth, design: design, analyse: analyse, q: qOf, e: eOf};
   }
   return {make: make, fisher: fisher, shrink: shrink, interval: interval, spread: spread, real: real, needed: needed, detectable: detectable, permutation: permutation, rng: rng, wrongFacts: wrongFacts};

@@ -104,6 +104,14 @@ var WORK = (function () {
     return p;
   }
 
+  var graded = {};
+  function forecast(ids) { // the next four weeks as things stand, or with these fixes shipped now
+    var id = weeks().length + "|" + site().length + "|" + last().iso;
+    if (graded.id !== id) graded = {id: id, record: G.record(weeks(), site())};
+    var changes = ids.map(function (i) { return {ts: S.now + (FX[i].ticket ? D.panel.ticket_days * DAY : 0), clears: FX[i].clears}; });
+    return {record: graded.record, weeks: G.ahead(weeks(), site(), changes).map(function (w) { w.iso = isoOf(w.ts); return w; })};
+  }
+
   /* ---------- experiments ---------- */
   function mondayAfter(ts) { var noon = Math.floor(ts / DAY) * DAY + DAY / 2; while (noon < ts || new Date(noon * 1000).getUTCDay() !== 1) noon += DAY; return noon; }
   function design(ids) { return G.design([].concat.apply([], ids.map(function (i) { return FX[i].clears; })), weeks(), site(), S.now); }
@@ -196,6 +204,6 @@ var WORK = (function () {
   function wrongAt(url) { return statements().filter(function (s) { return s.where === url && s.value !== S.facts[s.fact]; }); }
 
   return {D: D, G: G, FX: FX, CELLS: CELLS, S: function () { return S; }, KEY: KEY, change: change, set: set, back: back, sync: sync, decode: decode, reset: reset, weeks: weeks, last: last, week: week, index: index, site: site, open: open, findings: findings,
-    label: label, isoOf: isoOf, me: me, read: read, judge: judge, openFixes: openFixes, ready: ready, running: running, locked: locked, approve: approve, ship: ship, plan: plan, design: design, start: start,
+    label: label, isoOf: isoOf, me: me, read: read, judge: judge, openFixes: openFixes, ready: ready, running: running, locked: locked, approve: approve, ship: ship, plan: plan, forecast: forecast, design: design, start: start,
     analyse: analyse, next: next, nextIso: nextIso, cited: cited, statements: statements, said: said, wrongAt: wrongAt, note: note, tick: tick};
 })();

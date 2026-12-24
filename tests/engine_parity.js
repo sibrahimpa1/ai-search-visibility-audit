@@ -15,4 +15,6 @@ out.random_plans = I.random_plans.map(r => G.best(r.rates, r.causes, G.cleanRate
 out.month = G.correctAMonth(rates, I.panel.asks, I.panel.mix);
 out.designs = I.designs.map(k => G.design(k, W, S, now));
 out.experiments = I.experiments.map(x => G.analyse(x, W, S));
+out.forecasts = I.forecasts.map(c => G.ahead(W, S, c));
+out.record = G.record(W, S);
 process.stdout.write(JSON.stringify(out));

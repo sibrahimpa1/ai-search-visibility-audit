@@ -16,6 +16,7 @@ instead, for trying the API on your own machine. The server refuses to start wit
     GET  /api/facts, POST /api/facts/{id}/propose|confirm|withdraw {value}
     GET  /api/corrections?url=, POST /api/corrections {url}
     GET  /api/plan?hours=                        the fixes that win the most in those hours
+    GET  /api/forecast?hours=                    the next four weeks, as things stand or with that plan
     GET  /api/experiments, POST /api/experiments[/design] {fixes}, POST /api/experiments/{id}/stop
     GET  /api/jobs, /api/errors, /api/audit, /api/logs     not for the client
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/worker/run
@@ -267,6 +268,11 @@ def make_app(svc, tokens=None, worker=None):
     def plan(hours: float = 8, me: str = Me):
         read(me)
         return guard(svc.plan, hours)
+
+    @app.get("/api/forecast")
+    def forecast(hours: Optional[float] = None, me: str = Me):
+        read(me)
+        return guard(svc.forecast, hours)
 
     @app.get("/api/experiments")
     def experiments(me: str = Me):

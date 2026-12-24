@@ -2,7 +2,7 @@
 (function () {
   "use strict";
   var W = WORK, D = W.D, G = W.G, CELLS = W.CELLS, ENG = D.panel.engines, view = document.getElementById("view"), rail = document.getElementById("rail");
-  var Q = {}, REG = Object.create(null), UI = {real: false, sev: "all", kind: "all", eng: null, span: "all", find: "", list: "open"};
+  var Q = {}, REG = Object.create(null), UI = {ahead: "plan", real: false, sev: "all", kind: "all", eng: null, span: "all", find: "", list: "open"};
   D.questions.forEach(function (q) { Q[q.id] = q; });
   D.registry.forEach(function (f) { REG[f.id] = f; });
   var ROLE = {seo: "SEO lead", web: "Web lead", client: "Client", admin: "Admin"};
@@ -184,10 +184,14 @@
     function y(v) { return T + (h - T - B) * (1 - v / top); }
     var s = '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + " " + h + '" aria-hidden="true"><defs>' + o.lines.map(function (l, i) { return l.area ? '<linearGradient id="g' + id + "-" + i + '" x1="0" x2="0" y1="0" y2="1"><stop stop-color="' + l.color + '" stop-opacity=".3"/><stop offset="1" stop-color="' + l.color + '" stop-opacity="0"/></linearGradient>' : ""; }).join("") + "</defs>";
     [0, 0.25, 0.5, 0.75, 1].forEach(function (k) { if (h < 160 && k % 0.5) return; var v = k * top; s += '<line class="gl" x1="' + L + '" x2="' + (w - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text x="' + (L - 9) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + Math.round(100 * v) + u + "</text>"; });
-    if (o.band) {
-      var b = o.band.map(function (v, i) { return v && [x(o.weeks[i].ts), v]; }).filter(Boolean);
-      s += '<path d="' + curve(b.map(function (p) { return [p[0], y(p[1][1])]; })) + "L" + curve(b.slice().reverse().map(function (p) { return [p[0], y(p[1][0])]; })).slice(1) + 'Z" fill="' + (o.bandColor || "var(--a2)") + '" opacity=".2"/>';
+    if (o.from) {
+      var fx = x(o.weeks[o.from].ts);
+      s += '<rect class="future" x="' + fx + '" y="' + T + '" width="' + (w - R - fx) + '" height="' + (h - T - B) + '"/><text x="' + (fx + 9) + '" y="' + (T + 16) + '">Forecast</text>';
     }
+    (o.bands || (o.band ? [{values: o.band, color: o.bandColor}] : [])).forEach(function (bd) {
+      var b = bd.values.map(function (v, i) { return v && [x(o.weeks[i].ts), v]; }).filter(Boolean);
+      s += '<path d="' + curve(b.map(function (p) { return [p[0], y(p[1][1])]; })) + "L" + curve(b.slice().reverse().map(function (p) { return [p[0], y(p[1][0])]; })).slice(1) + 'Z" fill="' + (bd.color || "var(--a2)") + '" opacity="' + (bd.faint ? ".09" : ".2") + '"/>';
+    });
     (o.marks || []).forEach(function (m) {
       if (m.ts < t0 || m.ts > t1 + 86400) return;
       var mx = Math.min(x(m.ts), w - R);
@@ -210,13 +214,13 @@
       var px = e.clientX - el.getBoundingClientRect().left, best = 0;
       o.weeks.forEach(function (k, i) { if (Math.abs(x(k.ts) - px) < Math.abs(x(o.weeks[best].ts) - px)) best = i; });
       var tip = el.lastChild, cx = x(o.weeks[best].ts), near = (o.marks || []).filter(function (m) { return m.ts > o.weeks[best].ts - 7 * 86400 && m.ts <= o.weeks[best].ts; });
-      tip.innerHTML = "<b>" + W.label(o.weeks[best].iso) + "</b>" + o.lines.map(function (l) { var v = l.values[best]; return v === null || v === undefined || l.quiet ? "" : '<span><i class="dot" style="--c:' + l.color + '"></i>' + esc(l.name) + "<em>" + pc(v) + u + "</em></span>"; }).join("") +
+      tip.innerHTML = "<b>" + W.label(o.weeks[best].iso) + "</b>" + o.lines.map(function (l) { var v = l.values[best]; return v === null || v === undefined || l.after === best ? "" : '<span><i class="dot" style="--c:' + l.color + '"></i>' + esc(l.name) + "<em>" + pc(v) + u + "</em></span>"; }).join("") +
         (o.band && o.band[best] ? "<span>Likely range<em>" + pc(o.band[best][0]) + " to " + pc(o.band[best][1]) + u + "</em></span>" : "") + near.map(function (m) { return "<span>" + esc(m.text) + "</span>"; }).join("");
       tip.classList.add("on");
       var tw = tip.offsetWidth;
       tip.style.left = Math.max(0, Math.min(w - tw, cx > w / 2 ? cx - tw - 14 : cx + 14)) + "px";
       tip.style.top = Math.max(0, Math.min(h - tip.offsetHeight, 24)) + "px";
-      el.querySelector(".hover").innerHTML = '<line class="cur" x1="' + cx + '" x2="' + cx + '" y1="' + T + '" y2="' + (h - B) + '"/>' + o.lines.map(function (l) { var v = l.values[best]; return v === null || v === undefined || l.quiet ? "" : '<circle cx="' + cx + '" cy="' + y(v) + '" r="4" fill="' + l.color + '" stroke="#fff" stroke-width="1.5"/>'; }).join("");
+      el.querySelector(".hover").innerHTML = '<line class="cur" x1="' + cx + '" x2="' + cx + '" y1="' + T + '" y2="' + (h - B) + '"/>' + o.lines.map(function (l) { var v = l.values[best]; return v === null || v === undefined ? "" : '<circle cx="' + cx + '" cy="' + y(v) + '" r="4" fill="' + l.color + '" stroke="#fff" stroke-width="1.5"/>'; }).join("");
     };
     el.onpointerleave = function () { el.lastChild.classList.remove("on"); el.querySelector(".hover").innerHTML = ""; };
   }
@@ -251,10 +255,17 @@
     CELLS.forEach(function (c) { var d = W.read(c, to); wrong += d.wrong; runs += d.n; });
     var lines = ENG.map(function (e) { var on = UI.eng === e; return {name: eng(e), color: COLOR[e], values: weeks.map(function (w) { return overall(w, e); }), area: on, dim: UI.eng && !on}; });
     if (UI.eng) lines.push(lines.splice(ENG.indexOf(UI.eng), 1)[0]);
+    var fixes = [].concat.apply([], W.plan(S.hours).steps.map(function (s) { return s.fixes; })), plan = fixes.length && UI.ahead === "plan", F = W.forecast(plan ? fixes : []), gap = weeks.map(function () { return null; }), end = F.weeks[3], Z = end.all, rec = F.record;
+    function on(e) { return !UI.eng || UI.eng === e; }
+    var bands = ENG.filter(on).map(function (e) { return {color: COLOR[e], faint: !UI.eng, values: gap.slice(0, -1).concat([[overall(to, e), overall(to, e)]], F.weeks.map(function (w) { return [w.engines[e].low, w.engines[e].high]; }))}; });
+    ENG.forEach(function (e) { lines.push({name: eng(e), color: COLOR[e], dash: 1, dim: !on(e), after: weeks.length - 1, values: gap.slice(0, -1).concat([overall(to, e)], F.weeks.map(function (w) { return w.engines[e].p; }))}); });
+    var view1 = UI.eng ? end.engines[UI.eng] : Z, tops = [].concat.apply([], lines.map(function (l) { return l.values; })).concat([].concat.apply([], F.weeks.map(function (w) { return ENG.map(function (e) { return on(e) ? w.engines[e].high : 0; }); })));
     var marks = [];
     events().forEach(function (e) { var last = marks[marks.length - 1]; if (e.kind === "exp") return; if (last && last.ts === e.ts) last.text += ", " + e.text; else marks.push({ts: e.ts, text: e.text, icon: GLYPH[e.kind]}); });
-    var share = '<section class="card share" aria-label="Correct answers by assistant"><div class="plot"><div class="bar-row" style="margin-bottom:14px"><div><div class="muted">Answers that cite the site with the right facts</div><div class="row" style="margin-top:2px"><span class="big">' + pc(overall(to)) + "%</span>" + delta(overall(to) - overall(from), " points") + '</div></div></div>' +
-      chart({h: 292, weeks: weeks, lines: lines, max: ceiling([].concat.apply([], lines.map(function (l) { return l.values; }))), marks: marks, label: "Share of correct answers by week: " + ENG.map(function (e) { return eng(e) + " " + pc(overall(to, e)) + "%"; }).join(", ")}) + '</div><div class="tiles">' + ENG.map(function (e) {
+    var share = '<section class="card share" aria-label="Correct answers by assistant"><div class="plot"><div class="bar-row" style="margin-bottom:14px"><div><div class="muted">Answers that cite the site with the right facts</div><div class="row" style="margin-top:2px"><span class="big">' + pc(overall(to, UI.eng)) + "%</span>" + delta(overall(to, UI.eng) - overall(from, UI.eng), " points") + '</div></div><div class="next"><div class="muted">By ' + W.label(end.iso) + '</div><div class="row" style="margin-top:2px"><span class="big">' + pc(view1.p) + '%</span><span class="muted">' + pc(view1.low) + " to " + pc(view1.high) + '%</span></div></div>' +
+      (fixes.length ? '<div class="end">' + seg([["plan", "With the plan"], ["none", "No changes"]], plan ? "plan" : "none", "ahead", "Forecast") + "</div>" : "") + "</div>" +
+      chart({h: 292, weeks: weeks.concat(F.weeks), from: weeks.length - 1, bands: bands, band: UI.eng ? bands[0].values.map(function (v, i) { return i < weeks.length ? null : v; }) : null, lines: lines, max: ceiling(tops), marks: marks, label: "Share of correct answers by week: " + ENG.map(function (e) { return eng(e) + " " + pc(overall(to, e)) + "%"; }).join(", ") + ". Forecast for " + W.label(end.iso) + ": " + pc(Z.low) + " to " + pc(Z.high) + "%"}) +
+      (rec.made ? '<div class="row graded">' + badge(rec.landed + " of " + rec.made + " past forecasts landed", rec.landed >= 0.85 * rec.made ? "good" : "warn", "target") + (rec.last ? '<span class="muted small">' + W.label(to.iso) + ": forecast " + pc(rec.last.low) + " to " + pc(rec.last.high) + "%, came in at " + pc(rec.last.real) + "%</span>" : "") + "</div>" : "") + '</div><div class="tiles">' + ENG.map(function (e) {
         return '<button type="button" class="stat" style="--c:' + COLOR[e] + '" data-f="e' + e + '" data-do="engine:' + e + '" aria-pressed="' + (UI.eng === e) + '"><span class="label"><i class="dot"></i>' + eng(e) + '</span><span class="val">' + pc(overall(to, e)) + "%" + delta(overall(to, e) - overall(from, e)) + "</span></button>";
       }).join("") + "</div></section>";
     var tasks = todo(), p = W.plan(S.hours), ids = planned(p), won = [].concat.apply([], p.steps.map(function (s) { return s.cells; }));
@@ -705,6 +716,7 @@
     undo: function () { if (W.back()) { render(); toast("Undone."); } },
     reset: function () { W.reset(); render(); toast("Demo data reset."); },
     csv: csv,
+    ahead: function (v) { UI.ahead = v; render(); },
     span: function (v) { UI.span = v; render(); },
     engine: function (e) { UI.eng = UI.eng === e ? null : e; render(); },
     list: function (v) { UI.list = v; render(); },
