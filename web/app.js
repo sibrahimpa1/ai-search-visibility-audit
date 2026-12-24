@@ -1,439 +1,620 @@
-/* Sightline demo. Every finding, answer judgement, fix and proof comes from Python (window.SIGHT);
-   this file only keeps the approval state and recalculates the projection with web/score.js. */
+// The page: routes, views and actions. What happens to the data is in state.js and engine.js.
 (function () {
-  var D = window.SIGHT, $ = function (s, el) { return (el || document).querySelector(s); };
-  var ENG = Object.keys(D.engines), FX = {}, S = {view: "answers", sel: "q2|google_aio", page: "/pricing", as: "maya", st: {}, log: [], filter: "all", sev: "all"};
-  D.fixes.forEach(function (f) { FX[f.id] = f; S.st[f.id] = {approved: {}, shipped: false, rejected: null, assignee: null}; });
-  var STATUS = {cited: "Cited, correct", wrong: "Wrong or stale", mentioned: "Named, not linked", absent: "Not mentioned"};
-  var ROLE = {seo: "SEO lead", web: "Web lead"};
+  "use strict";
+  var W = WORK, D = W.D, G = W.G, CELLS = W.CELLS, ENG = D.panel.engines, view = document.getElementById("view"), rail = document.getElementById("rail");
+  var Q = {}, UI = {real: false, sev: "all", kind: "all"}, REG = {};
+  D.questions.forEach(function (q) { Q[q.id] = q; });
+  D.registry.forEach(function (f) { REG[f.id] = f; });
+  var ROLE = {seo: "SEO lead", web: "Web lead", client: "Client", admin: "Admin"};
+  var MAY = {ship: ["seo", "web"], assign: ["seo"], experiment: ["seo", "web"], fact: ["seo", "client"], correction: ["seo"], settings: ["admin"], ops: ["admin", "seo", "web"]};
+  var REPO = "https://github.com/sibrahimpa1/ai-search-visibility-audit";
 
-  function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]; }); }
-  function key(r, p) { return r + "|" + p; }
-  function toast(t) { var el = $("#toast"); el.textContent = t; el.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(function () { el.classList.remove("show"); }, 2600); }
-  function me() { return D.people[S.as]; }
-  function resolved() {
-    var out = {};
-    D.fixes.forEach(function (f) { if (S.st[f.id].shipped) f.resolves.forEach(function (k) { out[key(k[0], k[1])] = f.id; }); });
+  /* ---------- small helpers ---------- */
+  function esc(s) { return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, function (c) { return {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]; }); }
+  function may(what) { return MAY[what].indexOf(W.me().role) >= 0; }
+  function who(id) { return id ? (D.people[id] || {name: id}).name : "Scheduler"; }
+  function first(id) { return who(id).split(" ")[0]; }
+  function pc(x) { return Math.floor(100 * x + 0.5); }
+  function pts(x) { var n = pc(Math.abs(x)); return (n === 0 ? "" : x > 0 ? "+" : "−") + n; }
+  function num(x) { return Math.round(x).toLocaleString("en-US"); }
+  function hrs(h) { return h + " h"; }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many || one + "s"); }
+  function eng(e) { return D.engines[e].name; }
+  function nameOf(c) { return Q[G.q[c]].short + ", " + eng(G.e[c]); }
+  function link(c) { return "#answers/" + c.replace("|", "/"); }
+  function pageLink(p) { return D.pages[p] ? '<a class="mono" href="#page' + esc(p) + '">' + esc(p) + "</a>" : '<span class="mono">' + esc(p) + "</span>"; }
+  function bare(u) { return u.replace(/^https?:\/\//, ""); }
+  function ours(u) { return u.indexOf(D.origin) === 0; }
+  function show(f, v) { var t = REG[f].type; return t === "money" ? "$" + v + " a month" : t === "days" ? v + " days" : String(v); }
+  function btn(label, act, o) {
+    o = o || {};
+    return '<button type="button" class="btn' + (o.quiet ? " quiet" : "") + '" data-do="' + esc(act) + '"' + (o.off ? ' aria-disabled="true" title="' + esc(o.off) + '"' : "") + ">" + esc(label) + "</button>";
+  }
+  function tabs(list, on, label) {
+    return '<nav class="tabs" aria-label="' + label + '">' + list.map(function (t) { return '<a href="#' + t[0] + '"' + (t[0] === on ? ' aria-current="page"' : "") + ">" + t[1] + "</a>"; }).join("") + "</nav>";
+  }
+  function head(title, inner) { document.title = title + " · Sightline"; return '<div class="head"><h1>' + title + "</h1>" + (inner || "") + "</div>"; }
+  function closer(to) { return '<button type="button" class="btn quiet closer" data-do="go:' + to + '">Close</button>'; }
+  function list(items) { return items.length < 2 ? items.join("") : items.slice(0, -1).join(", ") + " and " + items[items.length - 1]; }
+
+  function toast(text, undo) {
+    var t = document.getElementById("toast");
+    t.innerHTML = "<span>" + esc(text) + "</span>" + (undo ? '<button type="button" data-do="undo">Undo</button>' : "");
+    t.classList.add("show");
+    clearTimeout(toast.t);
+    toast.t = setTimeout(function () { t.classList.remove("show"); }, undo ? 9000 : 5000);
+  }
+  function act(text, fn) { W.change(fn); render(); toast(text, true); }
+
+  /* ---------- rail ---------- */
+  var NAV = [["answers", "Answers"], ["facts", "Facts"], ["site", "Site"], ["fixes", "Fixes"], ["experiments", "Experiments"], ["settings", "Settings"]];
+  function drawRail(on) {
+    var S = W.S();
+    rail.innerHTML = '<a class="brand" href="#answers"><svg width="24" height="16" viewBox="0 0 24 16" aria-hidden="true"><path d="M1 8C5 2 19 2 23 8C19 14 5 14 1 8Z" fill="none" stroke="#fff" stroke-width="1.8"/><rect x="9" y="5" width="6" height="6" fill="#d3f26f"/></svg>Sightline</a>' +
+      '<nav aria-label="Main">' + NAV.map(function (n) { return '<a href="#' + n[0] + '"' + (n[0] === on ? ' aria-current="page"' : "") + ">" + n[1] + "</a>"; }).join("") + "</nav>" +
+      '<div class="clock"><b>' + W.label(W.isoOf(S.now), true) + "</b>" +
+      '<button type="button" data-do="next" title="Crawl the site and ask the assistants again">Run ' + W.label(W.nextIso()) + "</button></div>" +
+      '<div class="whom"><label><span class="hide-s small">Signed in as</span><select data-on="as" aria-label="Signed in as">' + Object.keys(D.people).map(function (k) {
+        var p = D.people[k]; return '<option value="' + k + '"' + (S.as === k ? " selected" : "") + ">" + esc(p.name.split(" ")[0] + ", " + ROLE[p.role]) + "</option>";
+      }).join("") + '</select></label><div class="demo">Demo data · <a href="' + REPO + '">GitHub</a> <button type="button" class="link" data-do="reset">Reset</button></div></div>';
+  }
+
+  /* ---------- the week ruler ---------- */
+  function range() {
+    var S = W.S(), all = W.weeks(), b = S.until ? W.index(S.until) : all.length - 1, a = W.index(S.since);
+    if (b < 1) b = all.length - 1;
+    if (a < 0 || a >= b) a = b - 1;
+    return {a: a, b: b, from: all[a], to: all[b]};
+  }
+  function dated(label) { // "3 Nov" to a day of the season the demo covers
+    var p = label.split(" "), m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].indexOf(p[1]);
+    return Date.UTC(m >= 8 ? 2026 : 2027, m, +p[0], 12) / 1000;
+  }
+  function events() {
+    var S = W.S(), out = [], by = {};
+    D.fixes.forEach(function (f) { var s = S.fix[f.id]; if (s.shipped && s.at) (by[s.at] = by[s.at] || []).push(f.id); });
+    Object.keys(by).forEach(function (d) { out.push({ts: dated(d), kind: "ship", text: plural(by[d].length, "fix", "fixes") + " shipped " + d}); });
+    D.alerts.forEach(function (a) { out.push({ts: dated(a.raised.split(" ").slice(1, 3).join(" ")), kind: "alert", text: D.rules[a.rule].title + " on " + a.path + ", closed the same day"}); });
+    S.exps.forEach(function (x) { out.push({ts: dated(x.at), kind: "exp", text: x.id + " started"}); });
     return out;
   }
-  function remaining() { var r = resolved(); return D.findings.filter(function (f) { return !r[key(f.rule, f.path)]; }); }
-  function expected(c) {
-    if (c.status === "cited" || !c.causes.length) return false;
-    var r = resolved();
-    return c.causes.every(function (k) { return k.rule !== "missing_page" && r[key(k.rule, k.path)]; });
+  var GLYPH = {ship: '<path d="M1 11L6 2L11 11Z" fill="currentColor"/>', alert: '<path d="M6 1L11 6L6 11L1 6Z" fill="#d1482b"/>', exp: '<circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="2"/>'};
+  function glyph(k) { return '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">' + GLYPH[k] + "</svg>"; }
+  function ruler(r) {
+    var ev = events(), all = W.weeks();
+    return '<div class="ruler" role="group" aria-label="Weeks to compare">' + all.map(function (w, i) {
+      var start = Date.parse(w.iso + "T00:00:00Z") / 1000, mine = ev.filter(function (e) { return e.ts >= start && e.ts < start + 7 * 86400; });
+      var cls = i === r.a ? "from" : i === r.b ? "to" : i > r.a && i < r.b ? "in" : "";
+      return '<button type="button" class="' + cls + '" data-do="week:' + w.iso + '"' + (i === r.a || i === r.b ? ' aria-pressed="true"' : "") + ' title="' + esc([W.label(w.iso)].concat(mine.map(function (e) { return e.text; })).join("\n")) + '">' + W.label(w.iso) +
+        '<span class="marks">' + mine.map(function (e) { return glyph(e.kind); }).join("") + "</span></button>";
+    }).join("") + "</div>";
   }
-  function fixesFor(rule, path) {
-    return D.fixes.filter(function (f) {
-      return f.resolves.some(function (k) { return k[0] === rule && k[1] === path; }) || (f.ticket && (f.target === path));
+
+  /* ---------- charts ---------- */
+  function chart(o) { // o: {w, h, weeks, lines: [{values, color, dash, name}], band, marks: [{ts, text}], on: [iso]}
+    var L = 32, R = o.right || 12, T = 8, B = 22, w = o.w, h = o.h, n = o.weeks.length, t0 = o.weeks[0].ts, t1 = o.weeks[n - 1].ts || 1;
+    function x(ts) { return L + (w - L - R) * (ts - t0) / Math.max(1, t1 - t0); }
+    function y(v) { return T + (h - T - B) * (1 - v); }
+    var s = '<svg width="100%" viewBox="0 0 ' + w + " " + h + '" role="img" aria-label="' + esc(o.label) + '">';
+    [0, 0.5, 1].forEach(function (v) { s += '<line class="ax" x1="' + L + '" x2="' + (w - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text x="0" y="' + (y(v) + 4) + '">' + 100 * v + "%</text>"; });
+    if (o.band) s += '<path d="M' + o.band.map(function (b, i) { return x(o.weeks[i].ts).toFixed(1) + " " + y(b[1]).toFixed(1); }).join("L") + "L" + o.band.slice().reverse().map(function (b, i) { return x(o.weeks[n - 1 - i].ts).toFixed(1) + " " + y(b[0]).toFixed(1); }).join("L") + 'Z" fill="#d3f26f" opacity=".55"/>';
+    (o.marks || []).forEach(function (m) {
+      if (m.ts < t0 || m.ts > t1 + 86400) return;
+      var mx = Math.min(x(m.ts), w - R);
+      s += '<line x1="' + mx + '" x2="' + mx + '" y1="' + T + '" y2="' + (h - B) + '" stroke="#0e1a16" stroke-dasharray="2 3"/>' + (m.short ? '<text x="' + (mx + (mx > w * 0.6 ? -4 : 4)) + '" y="' + (T + 10) + '" text-anchor="' + (mx > w * 0.6 ? "end" : "start") + '">' + esc(m.short) + "</text>" : "") + "<title>" + esc(m.text) + "</title>";
     });
+    o.lines.forEach(function (l) {
+      var pt = l.values.map(function (v, i) { return v === null ? null : [x(o.weeks[i].ts), y(v)]; }).filter(Boolean);
+      s += '<polyline fill="none" stroke="' + l.color + '" stroke-width="2"' + (l.dash ? ' stroke-dasharray="5 4"' : "") + ' points="' + pt.map(function (p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ") + '"/>';
+      l.values.forEach(function (v, i) { if (v !== null) s += '<circle cx="' + x(o.weeks[i].ts).toFixed(1) + '" cy="' + y(v).toFixed(1) + '" r="' + ((o.on || []).indexOf(o.weeks[i].iso) >= 0 ? 5 : 2.5) + '" fill="' + l.color + '"><title>' + W.label(o.weeks[i].iso) + ": " + pc(v) + "%</title></circle>"; });
+    });
+    s += '<text x="' + L + '" y="' + (h - 4) + '">' + W.label(o.weeks[0].iso) + '</text><text x="' + (w - R) + '" y="' + (h - 4) + '" text-anchor="end">' + W.label(o.weeks[n - 1].iso) + "</text>";
+    return s + "</svg>";
   }
-  function ready(f) { var s = S.st[f.id]; return !f.ticket && !s.rejected && !s.shipped && f.approvals.every(function (r) { return s.approved[r]; }); }
-  function sevPill(s) { return '<span class="sev ' + s + '">' + s + "</span>"; }
-  function fixLink(f) { var s = S.st[f.id]; return '<a href="#fixes/' + f.id + '" class="mono">' + f.id + "</a>" + (s.shipped ? ' <span class="ok">shipped</span>' : f.ticket ? ' <span class="muted">ticket</span>' : ""); }
 
-  /* ---------- top bar ---------- */
-  function top() {
-    var h = healthScore(remaining()), exp = D.cells.filter(expected).length, open = D.fixes.filter(function (f) { return !S.st[f.id].shipped && !S.st[f.id].rejected; }).length;
-    $("#scoreline").innerHTML =
-      '<div class="sc"><b>' + h + '</b><span>site health out of 100</span>' + (h !== D.health ? "<em>was " + D.health + "</em>" : "") + "</div>" +
-      '<div class="sc"><b>' + D.visibility + '%</b><span>of AI answers cite the site correctly</span>' + (exp ? "<em>+" + exp + " expected</em>" : "") + "</div>" +
-      '<div class="sc"><b>' + open + '</b><span>fixes and tickets open</span></div>';
-    $("#who").innerHTML = Object.keys(D.people).map(function (k) {
-      var p = D.people[k]; return '<button data-as="' + k + '" class="' + (S.as === k ? "on" : "") + '" title="' + esc(p.title) + '">' + esc(p.name.split(" ")[0]) + " · " + esc(p.title.split(",")[0]) + "</button>";
+  /* ---------- answers ---------- */
+  var ANSWER_TABS = [["answers", "Questions"], ["sources", "Sources"]];
+  function overall(w) { var k = 0, n = 0; CELLS.forEach(function (c) { k += w.cells[c][0]; n += w.cells[c][1]; }); return k / n; }
+  function vAnswers(arg) {
+    var r = range(), m = G.movement(W.weeks(), W.site(), r.a, r.b), sel = CELLS.indexOf(arg.replace("/", "|")) >= 0 ? arg.replace("/", "|") : null, on = sel || "q2|google_aio";
+    var real = CELLS.filter(function (c) { return m.cells[c].real; }).length, now = overall(r.to), was = overall(r.from);
+    var rows = D.questions.map(function (q) {
+      return '<tr><th scope="row">' + esc(q.text) + "<span>" + num(W.S().asks[q.id]) + " a month</span></th>" + ENG.map(function (e) {
+        var c = q.id + "|" + e, d = W.read(c, r.to), mv = m.cells[c], cited = d.cited / d.n, wrong = d.wrong / d.n;
+        var say = d.wrong ? d.wrong + " of " + d.n + " wrong" : cited < 0.5 ? (d.mentioned >= d.absent ? "Named, no link" : "Not mentioned") : "";
+        return '<td><button type="button" class="cell' + (mv.real ? " isreal" : "") + '" data-f="' + c + '" data-do="cell:' + c + '" aria-pressed="' + (c === on) + '" aria-label="' + esc(q.text + " " + eng(e) + ": correct in " + pc(cited) + " percent, " + pts(mv.delta) + " points, " + (mv.real ? "a real change" : "within the noise") + (say ? ", " + say : "")) + '">' +
+          '<i style="width:' + pc(cited) + '%"></i><i class="w" style="width:' + pc(wrong) + '%"></i><em>' + eng(e) + "</em><span><b>" + pc(cited) + '%</b><span class="d' + (mv.real ? " real" : "") + '">' + (mv.real ? (mv.delta > 0 ? "▲ " : "▼ ") : "") + pts(mv.delta) + "</span></span><small>" + say + "</small></button></td>";
+      }).join("") + "</tr>";
     }).join("");
+    return head("Answers", tabs(ANSWER_TABS, "answers", "Answers") + '<span class="push row"><label class="check"><input type="checkbox" data-on="real" data-f="real"' + (UI.real ? " checked" : "") + "> Real changes only</label>" + btn("Export CSV", "csv", {quiet: true}) + "</span>") +
+      ruler(r) + '<div class="split' + (sel ? " show" : "") + '"><div><h2 style="margin-bottom:12px">' + pc(now) + "% correct, " + (pc(now) === pc(was) ? "unchanged since " : (now > was ? "up" : "down") + " from " + pc(was) + "% on ") + W.label(r.from.iso) + ". " + (real ? plural(real, "answer") + " really changed." : "No answer really changed.") + "</h2>" +
+      '<table class="grid' + (UI.real ? " dim" : "") + '"><colgroup><col class="q"><col span="4"></colgroup><thead><tr><th scope="col"><span class="skip">Question</span></th>' + ENG.map(function (e) {
+        var band = pc(1.96 * Math.sqrt(2 * 0.25 * m.phi[e] / r.to.cells[CELLS[0]][1]));
+        return '<th scope="col" title="How far an even answer moves between two weeks in which nothing changed, 95% of the time"><b>' + eng(e) + "</b><br>noise ±" + band + "</th>";
+      }).join("") + "</tr></thead><tbody>" + rows + "</tbody></table>" +
+      '<div class="key"><span><i class="c"></i>Cites the site, facts right</span><span><i class="w"></i>Wrong or outdated</span><span><b style="color:var(--ink)">▲ +40</b> real change in points</span><span>+15 within the noise</span></div></div>' + evidence(on, r, m) + "</div>";
   }
-
-  /* ---------- AI answers ---------- */
-  function answerText(c) {
-    var t = esc(c.text);
-    t = t.replace(new RegExp("\\b(" + D.brand + ")\\b", "g"), '<span class="hl">$1</span>');
-    c.wrong.forEach(function (w) {
-      var rx = w.fact === "soc2" ? new RegExp("SOC 2 " + w.said, "g") : new RegExp("\\$" + w.said + "\\s*/\\s*month", "g");
-      t = t.replace(rx, function (m) { return '<span class="bad" title="The site says ' + esc(w.fact === "soc2" ? "SOC 2 " + w.site : "$" + w.site + "/month") + '">' + m + "</span>"; });
+  function quote(a) {
+    var t = esc(a.entry.text).replace(new RegExp("\\b" + D.brand + "\\b", "g"), "<mark>$&</mark>");
+    a.wrong.forEach(function (w) {
+      var type = REG[w.fact].type, rx = new RegExp((type === "money" ? "\\$" : "\\b") + String(w.said).replace(/[^\w ]/g, "\\$&") + "\\b(?!\\d)", "g");
+      t = t.replace(rx, function (x) { return '<mark class="x">' + x + "</mark>"; });
     });
     return t;
   }
-  function vAnswers() {
-    var parts = S.sel.split("|"), cell = D.cells.find(function (c) { return c.q === parts[0] && c.engine === parts[1]; }) || D.cells[0];
-    var rows = D.questions.map(function (q) {
-      return '<tr><td class="q"><span>' + esc(q.intent) + "</span><b>" + esc(q.text) + "</b></td>" + ENG.map(function (e) {
-        var c = D.cells.find(function (x) { return x.q === q.id && x.engine === e; });
-        var sub = c.ours.length ? c.ours[0] : c.competitors.length ? c.competitors.join(", ") : c.citations.length ? "other sources" : "no sources";
-        return '<td><button class="cell ' + c.status + (c === cell ? " sel" : "") + '" data-cell="' + q.id + "|" + e + '" aria-label="' + esc(D.engines[e].name + ": " + STATUS[c.status]) + '">' +
-          "<b>" + STATUS[c.status] + "</b><small>" + esc(sub) + "</small>" + (expected(c) ? '<span class="exp" title="Every cause is fixed">FIXED</span>' : "") + "</button></td>";
-      }).join("") + "</tr>";
+  var VERDICT = {cited: "Correct", wrong: "Wrong", mentioned: "Named, no link", absent: "Not mentioned"};
+  function fixesFor(k) { return D.fixes.filter(function (f) { return f.clears.indexOf(k) >= 0; }); }
+  function causeText(k) { var i = k.indexOf(":"), rule = k.slice(0, i); return {rule: rule, path: k.slice(i + 1), title: D.rules[rule] ? D.rules[rule].title : rule === "missing_page" ? "No page answers this" : rule}; }
+  function evidence(c, r, m) {
+    var q = Q[G.q[c]], e = G.e[c], d = W.read(c, r.to), phi = m.phi[e], mv = m.cells[c], all = W.weeks(), S = W.S();
+    var ci = ENGINE.interval(d.cited, d.n, phi), before = r.from.cells[c], up = mv.delta >= 0, need = ENGINE.needed(before, d.n, phi, up);
+    var moved = pc(Math.abs(mv.delta)) === 0 ? "No change since " + W.label(r.from.iso) + "." : (up ? "Up " : "Down ") + plural(pc(Math.abs(mv.delta)), "point") + " since " + W.label(r.from.iso) + ". " +
+      (mv.real ? "A real change." : "Within the noise" + (need === null ? "." : "; " + need + " of " + d.n + " correct would be real."));
+    var open = W.open(), why = D.panel.bases[c].map(function (k) {
+      var x = causeText(k), here = open.indexOf(k) >= 0, fx = fixesFor(k)[0], s = fx && S.fix[fx.id], due = null;
+      if (!here) {
+        var gone = W.site().filter(function (v, i, l) { return i && v.keys.indexOf(k) < 0 && l[i - 1].keys.indexOf(k) >= 0; }).pop();
+        due = gone ? gone.ts + D.panel.lag[e] * 86400 : 0;
+        if (due <= all[all.length - 1].ts) return "";
+      }
+      return "<li><b>" + esc(x.title) + "</b><br>" + pageLink(x.path) + (fx ? ' · <a href="#fixes/' + fx.id + '">' + (here ? (fx.ticket ? (s.assignee ? "With " + esc(s.assignee.split(" ")[0]) : "Open ticket") : "Open fix") : "Fixed") + "</a>" : "") +
+        (here ? "" : ". " + eng(e) + " re-reads by " + W.label(W.isoOf(due)) + ".") + "</li>";
     }).join("");
-    var bars = ENG.map(function (e) {
-      var cs = D.cells.filter(function (c) { return c.engine === e; }), n = cs.length;
-      var seg = ["cited", "wrong", "mentioned", "absent"].map(function (s) {
-        var k = cs.filter(function (c) { return c.status === s; }).length;
-        return k ? '<s style="width:' + (100 * k / n) + "%;background:var(--" + {cited: "cite", wrong: "wrong", mentioned: "ment", absent: "line"}[s] + ')" title="' + k + " " + STATUS[s] + '"></s>' : "";
+    var marks = D.fixes.filter(function (f) { return S.fix[f.id].shipped && G.relevant(c, f.clears).length; }).map(function (f) { return {ts: dated(S.fix[f.id].at), text: f.id + " shipped"}; });
+    return '<aside class="panel" aria-label="Evidence" tabindex="-1">' + closer("answers") + "<h2>" + esc(q.text) + '</h2><p class="mute">' + eng(e) + ", " + W.label(r.to.iso) + ", asked " + d.n + " times</p>" +
+      '<div class="row" style="margin-top:12px;gap:12px"><span class="big">' + pc(d.cited / d.n) + '%</span><span class="mute small">likely between<br>' + pc(ci[0]) + "% and " + pc(ci[1]) + '%</span></div><p style="margin-top:4px">' + moved + "</p>" +
+      '<div style="margin-top:12px">' + chart({w: 366, h: 132, weeks: all, on: [r.from.iso, r.to.iso], marks: marks, label: "Share of correct answers by week",
+        band: all.map(function (w) { return ENGINE.interval(w.cells[c][0], w.cells[c][1], phi); }), lines: [{values: all.map(function (w) { return w.cells[c][0] / w.cells[c][1]; }), color: "#14573a"}]}) + "</div>" +
+      (why ? '<section><h3>Why it is lost</h3><ul class="why">' + why + "</ul></section>" : "") +
+      "<section><h3>What it said</h3><div>" + d.answers.map(function (a) {
+        return '<div class="said"><span class="n">' + a.n + "×</span><div><b class=\"" + (a.status === "cited" ? "good" : a.status === "wrong" ? "fail" : "") + '">' + VERDICT[a.status] + "</b><p>" + quote(a) + "</p>" + a.entry.citations.map(function (u) { return '<div class="src">' + (ours(u) ? pageLink(u.slice(D.origin.length) || "/") : '<a href="#sources/' + encodeURIComponent(u) + '">' + esc(bare(u)) + "</a>") + "</div>"; }).join("") +
+          (a.wrong.length ? '<p class="small">Should be ' + list(a.wrong.map(function (w) { return '<a href="#facts/' + w.fact + '">' + esc(show(w.fact, w.site)) + "</a>"; })) + "</p>" : "") + "</div></div>";
+      }).join("") + "</div></section></aside>";
+  }
+
+  /* ---------- sources ---------- */
+  function kindOf(u) { return ours(u) ? "Our site" : (D.sources[u] || [])[1] === "competitor" ? "Competitor" : "Independent"; }
+  function vSources(arg) {
+    var all = W.cited(W.last()), sel = arg ? decodeURIComponent(arg) : null, S = W.S();
+    var on = all.filter(function (s) { return s.url === sel; })[0] || all.filter(function (s) { return !ours(s.url); })[0], total = CELLS.length * W.read(CELLS[0], W.last()).n;
+    var shown = all.filter(function (s) { return UI.kind === "all" || (UI.kind === "ours") === ours(s.url); });
+    var body = shown.map(function (s) {
+      var bad = !ours(s.url) && W.wrongAt(s.url).length, cor = S.corr[s.url];
+      return '<tr class="' + (s === on ? "on" : "") + '"><td><button type="button" class="rowbtn" data-f="' + esc(s.url) + '" data-do="go:sources/' + encodeURIComponent(s.url) + '"><b class="mono">' + esc(ours(s.url) ? s.url.slice(D.origin.length) || "/" : bare(s.url)) + "</b></button></td><td>" + kindOf(s.url) + '</td><td class="num">' + s.runs + '</td><td class="hide-s">' +
+        esc(Object.keys(s.by).map(function (c) { return Q[G.q[c]].short; }).filter(function (x, i, l) { return l.indexOf(x) === i; }).join(", ")) + "</td><td>" + (cor ? (cor.status === "sent" ? "Correction sent" : '<span class="good">Corrected</span>') : bad ? '<span class="fail">' + plural(bad, "wrong fact") + "</span>" : "") + "</td></tr>";
+    }).join("");
+    return head("Answers", tabs(ANSWER_TABS, "sources", "Answers") + '<span class="push"><select data-on="kind" data-f="kind" aria-label="Show">' + [["all", "All sources"], ["theirs", "Other sites"], ["ours", "Our site"]].map(function (k) { return '<option value="' + k[0] + '"' + (UI.kind === k[0] ? " selected" : "") + ">" + k[1] + "</option>"; }).join("") + "</select></span>") +
+      '<div class="split' + (sel ? " show" : "") + '"><div class="scroll"><table class="t"><thead><tr><th>Page</th><th>Kind</th><th class="num">Runs of ' + total + '</th><th class="hide-s">Cited for</th><th></th></tr></thead><tbody>' + body + "</tbody></table></div>" + (on ? source(on) : "") + "</div>";
+  }
+  function source(s) {
+    var S = W.S(), qs = Object.keys(s.by).map(function (c) { return G.q[c]; }).filter(function (x, i, l) { return l.indexOf(x) === i; });
+    var h = '<aside class="panel" aria-label="Source" tabindex="-1">' + closer("sources") + '<h2 class="mono" style="font-size:14px;overflow-wrap:anywhere">' + esc(bare(s.url)) + '</h2><p class="mute">' + kindOf(s.url) + "</p>";
+    if (ours(s.url)) return h + "<section><h3>Cited by</h3><ul class=\"why\">" + Object.keys(s.by).map(function (c) { return '<li><a href="' + link(c) + '">' + esc(nameOf(c)) + "</a> · " + s.by[c] + " runs</li>"; }).join("") + "</ul><p>" + pageLink(s.url.slice(D.origin.length) || "/") + "</p></section></aside>";
+    var wrong = W.wrongAt(s.url), cor = S.corr[s.url];
+    if (wrong.length || cor) {
+      h += "<section><h3>Wrong facts</h3>" + (wrong.length ? '<ul class="why">' + wrong.map(function (x) { return "<li>" + esc(REG[x.fact].label) + ': <mark class="x">' + esc(show(x.fact, x.value)) + "</mark> should be <a href=\"#facts/" + x.fact + '">' + esc(show(x.fact, S.facts[x.fact])) + "</a></li>"; }).join("") + "</ul>" : '<p class="good">Corrected ' + (cor.seen || "") + "</p>");
+      if (wrong.length) h += cor && cor.status === "sent" ? '<p class="mute">Correction sent ' + cor.at + " by " + esc(first(cor.by)) + "</p>" : '<details style="margin:8px 0"><summary>Correction request</summary><pre style="margin-top:8px">' + esc(letter(s.url, wrong)) + "</pre></details>" + btn("Send correction", "correct:" + s.url, {off: may("correction") ? "" : "Only the SEO lead sends corrections"});
+      h += "</section>";
+    }
+    qs.forEach(function (q) {
+      var g = D.gaps[q], theirs = g && g.theirs[s.url];
+      if (!theirs) return;
+      h += "<section><h3>" + esc(Q[q].text) + '</h3><table class="t small"><thead><tr><th></th><th>This page</th><th>' + (g.page ? pageLink(g.page) : "Ours") + "</th></tr></thead><tbody>" + D.features.map(function (f) {
+        function yn(v) { return '<span class="yn ' + (v ? "y" : "n") + '">' + (v ? "Yes" : "No") + "</span>"; }
+        return "<tr><td>" + esc(f[1]) + "</td><td>" + yn(theirs[f[0]]) + "</td><td>" + (g.ours ? yn(g.ours[f[0]]) : '<span class="mute">No page</span>') + "</td></tr>";
+      }).join("") + "</tbody></table>" + (function () {
+        var f = D.fixes.filter(function (x) { return x.ticket && !S.fix[x.id].shipped && CELLS.some(function (c) { return G.q[c] === q && x.clears.some(function (k) { return D.panel.bases[c].indexOf(k) >= 0; }); }); })[0];
+        return f ? '<p style="margin-top:8px"><a href="#fixes/' + f.id + '">' + esc(f.title) + "</a></p>" : "";
+      })() + "</section>";
+    });
+    return h + "</aside>";
+  }
+  function letter(url, wrong) {
+    var S = W.S(), one = wrong.length === 1;
+    return "Subject: Correction for " + bare(url) + "\n\nHello,\n\nYour page about " + D.brand + " has " + (one ? "a detail that is" : "details that are") + " out of date:\n\n" + wrong.map(function (x) {
+      return "- It says " + show(x.fact, x.value) + " for " + REG[x.fact].label + ". The current value is " + show(x.fact, S.facts[x.fact]) + ": " + D.origin + REG[x.fact].page;
+    }).join("\n") + "\n\nCould you update it? We can confirm anything you need.\n\n" + D.brand + "\nhttps://" + D.domain + "\n";
+  }
+
+  /* ---------- facts ---------- */
+  function vFacts(arg) {
+    var S = W.S(), on = REG[arg] ? arg : "soc2";
+    var rows = D.registry.map(function (f) {
+      var st = W.statements(f.id), bad = st.filter(function (s) { return s.value !== S.facts[f.id]; }), said = W.said(f.id), n = said.right + said.wrongRuns;
+      function where(own) { var l = st.filter(function (s) { return !!s.ours === own; }), b = l.filter(function (s) { return s.value !== S.facts[f.id]; }).length; return !l.length ? '<span class="mute">None</span>' : b ? '<span class="fail">' + b + " of " + l.length + " wrong</span>" : l.length + " right"; }
+      return '<tr class="' + (f.id === on ? "on" : "") + '"><td><button type="button" class="rowbtn" data-f="' + f.id + '" data-do="go:facts/' + f.id + '"><b>' + esc(f.label) + "</b></button></td><td>" + esc(show(f.id, S.facts[f.id])) + (S.proposed[f.id] ? '<br><span class="small">' + esc(show(f.id, S.proposed[f.id].value)) + " proposed</span>" : "") + "</td><td>" + where(true) + "</td><td>" + where(false) + "</td><td>" +
+        (!n ? '<span class="mute">Never said</span>' : said.wrongRuns ? '<span class="fail">' + said.wrongRuns + " of " + n + " wrong</span>" : n + " right") + "</td></tr>";
+    }).join("");
+    return head("Facts") + '<div class="split' + (REG[arg] ? " show" : "") + '"><div class="scroll"><table class="t"><thead><tr><th>Fact</th><th>Value</th><th>On the site</th><th>Elsewhere</th><th>In answers</th></tr></thead><tbody>' + rows + "</tbody></table></div>" + fact(on) + "</div>";
+  }
+  function fact(id) {
+    var S = W.S(), f = REG[id], v = S.facts[id], p = S.proposed[id], said = W.said(id), st = W.statements(id), can = may("fact"), form;
+    var no = can ? "" : "Only the SEO lead and the client change facts";
+    if (p) {
+      form = "<p>" + esc(first(p.by)) + " proposes <b>" + esc(show(id, p.value)) + '</b></p><div class="row" style="margin-top:8px">' + btn("Confirm", "confirm:" + id, {off: no || (p.by === S.as ? "A second person confirms a new value" : "")}) + btn("Withdraw", "withdraw:" + id, {quiet: true, off: no}) + "</div>" + (p.by === S.as ? '<p class="small mute" style="margin-top:8px">Someone else confirms it.</p>' : "");
+    } else {
+      var input = f.type === "choice" ? '<select id="newval" aria-label="New value">' + f.choices.map(function (c) { return "<option" + (c === v ? " selected" : "") + ">" + esc(c) + "</option>"; }).join("") + "</select>" : '<input id="newval" type="number" aria-label="New value" value="' + esc(v) + '" style="width:112px">';
+      form = '<form class="row" data-form="propose:' + id + '">' + input + '<button class="btn quiet" type="submit"' + (no ? ' aria-disabled="true" title="' + no + '"' : "") + ">Propose</button></form>";
+    }
+    return '<aside class="panel" aria-label="Fact" tabindex="-1">' + closer("facts") + "<h2>" + esc(f.label) + '</h2><p class="big" style="margin:4px 0 12px">' + esc(show(id, v)) + "</p>" + form +
+      (said.wrong.length ? "<section><h3>Wrong in answers</h3><ul class=\"why\">" + said.wrong.map(function (x) {
+        return "<li><b>" + x.runs + '×</b> <mark class="x">' + esc(show(id, x.value)) + "</mark> in " + x.cells.filter(function (c, i, l) { return l.indexOf(c) === i; }).map(function (c) { return '<a href="' + link(c) + '">' + esc(nameOf(c)) + "</a>"; }).join("; ") +
+          (x.from.length ? "<br>from " + x.from.map(function (u) { return u[0] === "/" ? pageLink(u) : '<a class="mono" href="#sources/' + encodeURIComponent(u) + '">' + esc(bare(u)) + "</a>"; }).join(", ") : "") + "</li>";
+      }).join("") + "</ul></section>" : "") +
+      "<section><h3>Stated on</h3>" + (st.length ? '<ul class="why">' + st.slice().sort(function (a, b) { return (a.value === v) - (b.value === v); }).map(function (s) {
+        return "<li>" + (s.ours ? pageLink(s.where) : '<a class="mono" href="#sources/' + encodeURIComponent(s.where) + '">' + esc(bare(s.where)) + "</a>") + ' <span class="mute">' + esc(s.part) + "</span><br>" + (s.value === v ? esc(show(id, s.value)) : '<mark class="x">' + esc(show(id, s.value)) + "</mark>") + "</li>";
+      }).join("") + "</ul>" : '<p class="mute">Nowhere.</p>') + "</section></aside>";
+  }
+
+  /* ---------- site ---------- */
+  var SITE_TABS = [["site", "Pages"], ["issues", "Issues"], ["files", "Files"], ["crawls", "Crawls"]];
+  function siteHead(on) { return head("Site", tabs(SITE_TABS, on, "Site")); }
+  function sev(s) { return '<span class="sev ' + s + '">' + s.charAt(0).toUpperCase() + s.slice(1) + "</span>"; }
+  function crawledAt() { return D.crawls[0].at.split(" ").slice(0, 3).join(" "); }
+  function vSite(arg) {
+    var path = D.pages[arg] ? arg : "/pricing", now = W.findings(), by = {}, groups = {};
+    now.forEach(function (f) { by[f.path] = (by[f.path] || 0) + 1; });
+    Object.keys(D.pages).sort().forEach(function (p) { var g = "/" + (p.split("/")[1] || ""), k = Object.keys(D.pages).filter(function (x) { return x.indexOf(g + "/") === 0; }).length ? g : "Other"; (groups[p === "/" ? "Other" : k] = groups[p === "/" ? "Other" : k] || []).push(p); });
+    var tree = Object.keys(groups).sort(function (a, b) { return (a === "Other") - (b === "Other") || (a < b ? -1 : 1); }).map(function (g) {
+      return "<h3>" + (g === "Other" ? "Top level" : esc(g)) + "</h3>" + groups[g].map(function (p) { return '<a href="#page' + esc(p) + '" data-f="' + esc(p) + '"' + (p === path ? ' aria-current="page"' : "") + "><span>" + esc(p) + "</span>" + (by[p] ? '<span class="fail" title="' + plural(by[p], "issue") + '">' + by[p] + "</span>" : "") + "</a>"; }).join("");
+    }).join("");
+    return siteHead("site") + '<div class="site paged"><nav class="tree' + (D.pages[arg] ? "" : " open") + '" aria-label="Pages">' + tree + "</nav><div>" + page(path, now.filter(function (f) { return f.path === path; })) + "</div></div>";
+  }
+  function issueRow(f) {
+    var fx = fixesFor(f.rule + ":" + f.path)[0];
+    return "<tr><td>" + sev(f.severity) + "</td><td><b>" + esc(D.rules[f.rule].title) + '</b><br><span class="mute">' + esc(f.evidence) + "</span></td><td>" + (fx ? '<a href="#fixes/' + fx.id + '">' + (fx.ticket ? "Ticket" : "Fix") + "</a>" : "") + "</td></tr>";
+  }
+  function page(path, found) {
+    var p = D.pages[path], S = W.S(), since = D.fixes.filter(function (f) { var s = S.fix[f.id]; return s.shipped && !D.state[f.id].shipped && (f.target === path || f.clears.some(function (k) { return k.slice(k.indexOf(":") + 1) === path; })); });
+    var h = '<p class="back"><a href="#site">All pages</a></p><div class="row between" style="margin-bottom:16px"><h2 class="mono" style="font-size:16px">' + esc(path) + '</h2><span class="mute">Read ' + crawledAt() + (since.length ? ". Shipped since: " + since.map(function (f) { return '<a href="#fixes/' + f.id + '">' + f.id + "</a>"; }).join(", ") : "") + "</span></div>";
+    if (found.length) h += '<table class="t" style="margin-bottom:24px"><tbody>' + found.map(issueRow).join("") + "</tbody></table>";
+    if (p.chain && p.chain.length) h += "<p>Redirects: " + p.chain.concat([p.final]).map(function (x) { return pageLink(x); }).join(" → ") + "</p>";
+    if (p.status !== 200) return h + "<p>HTTP " + p.status + ". Linked from " + (p.inlinks || []).map(pageLink).join(", ") + "</p>";
+    var t = p.title || "(no title)", d = p.desc || p.lead || "", noidx = (p.robots || "").indexOf("noindex") >= 0, canon = p.canonical && p.canonical !== D.origin + path;
+    h += '<div class="cols"><section><h3>Search result</h3><div class="serp"><div class="small mute">' + esc(D.domain + (path === "/" ? "" : path.replace(/\/$/, "").replace(/\//g, " › "))) + '</div><div class="t1">' + esc(t.length > 60 ? t.slice(0, 59) + "…" : t) + "</div><div>" + esc(d.length > 158 ? d.slice(0, 157) + "…" : d) + "</div>" + (p.desc ? "" : '<div class="small mute">No description, so the engine picks this text.</div>') + "</div></section>" +
+      '<section><h3>Who can read it</h3><table class="t small"><thead><tr><th>Crawler</th><th>Allowed</th><th>Indexable</th><th class="num">Words</th></tr></thead><tbody>' + D.bots.map(function (b) {
+        var ok = D.robots.bots[b];
+        return '<tr><td class="mono">' + esc(b) + "</td><td>" + (ok ? "Yes" : '<span class="fail">No</span>') + "</td><td>" + (!ok ? "" : noidx ? '<span class="fail">Noindex</span>' : canon ? '<span class="fail">Canonical elsewhere</span>' : "Yes") + '</td><td class="num">' + (ok ? p.words : "") + "</td></tr>";
+      }).join("") + "</tbody></table></section>" +
+      '<section><h3>Head</h3><dl class="kv"><dt>Title</dt><dd>' + esc(p.title || "None") + "</dd><dt>Description</dt><dd>" + esc(p.desc || "None") + "</dd><dt>Robots</dt><dd>" + esc(p.robots || "None") + "</dd><dt>Canonical</dt><dd>" + esc(p.canonical || "None") + "</dd><dt>H1</dt><dd>" + ((p.h1 || []).map(esc).join("<br>") || "None") +
+      "</dd><dt>hreflang</dt><dd>" + ((p.hreflang || []).map(function (x) { return esc(x[0] + " " + x[1].replace(D.origin, "")); }).join("<br>") || "None") + "</dd><dt>Weight</dt><dd>" + (p.page_bytes >= 1e5 ? (p.page_bytes / 1e6).toFixed(2) + " MB" : Math.max(1, Math.round((p.page_bytes || 0) / 1e3)) + " KB") + "</dd></dl></section>" +
+      "<section><h3>Structured data</h3>" + ((p.jsonld || []).map(function (j) { return (j.problems.length ? '<p class="fail">' + esc(j.problems.join("; ")) + "</p>" : "") + "<pre>" + esc(pretty(j.raw)) + "</pre>"; }).join("") || '<p class="mute">None.</p>') + "</section>" +
+      ((p.imgs || []).length ? '<section class="wide scroll"><h3>Images</h3><table class="t small"><thead><tr><th>File</th><th class="num">MB</th><th>Loading</th><th>Size</th><th>Alt</th></tr></thead><tbody>' + p.imgs.map(function (i) {
+        return '<tr><td class="mono">' + esc(i.src) + '</td><td class="num">' + (i.bytes / 1e6).toFixed(2) + "</td><td>" + esc(i.loading || "eager") + "</td><td>" + (i.width ? i.width + " × " + i.height : '<span class="fail">Missing</span>') + "</td><td>" + (i.alt ? esc(i.alt) : '<span class="fail">Missing</span>') + "</td></tr>";
+      }).join("") + "</tbody></table></section>" : "") + "</div>";
+    return h;
+  }
+  function pretty(raw) { try { return JSON.stringify(JSON.parse(raw), null, 1); } catch (e) { return raw; } }
+
+  function vIssues() {
+    var now = W.findings(), keys = now.map(function (f) { return f.rule + ":" + f.path; }), done = D.findings.filter(function (f) { return keys.indexOf(f.rule + ":" + f.path) < 0; });
+    function group(fs) {
+      var g = {};
+      fs.forEach(function (f) { var k = f.rule + "|" + f.template; (g[k] = g[k] || {rule: f.rule, severity: f.severity, items: []}).items.push(f); });
+      return Object.keys(g).map(function (k) { g[k].weight = causeWeight(g[k].severity, g[k].items.length); return g[k]; }).sort(function (a, b) { return b.weight - a.weight || (a.rule < b.rule ? -1 : 1); });
+    }
+    function rows(gs) {
+      return gs.map(function (g) {
+        return "<tr><td>" + sev(g.severity) + '</td><td><b title="' + esc(D.rules[g.rule].why) + '">' + esc(D.rules[g.rule].title) + "</b>" + g.items.map(function (f) { return '<div class="small">' + pageLink(f.path) + ' <span class="mute">' + esc(f.evidence) + "</span></div>"; }).join("") + '</td><td class="nw">' +
+          fixLinks(g.items) + "</td></tr>";
       }).join("");
-      var cited = cs.filter(function (c) { return c.status === "cited"; }).length;
-      return '<div class="bar"><span>' + esc(D.engines[e].name) + "</span><div>" + seg + '</div><b class="mono">' + cited + "/" + n + "</b></div>";
-    }).join("");
-    var comp = {};
-    D.cells.forEach(function (c) { c.competitors.forEach(function (n) { comp[n] = (comp[n] || 0) + 1; }); });
-    var ours = D.cells.filter(function (c) { return c.ours.length; }).length;
-    $("#view").innerHTML =
-      "<h1>What AI assistants say about " + esc(D.brand) + "</h1>" +
-      '<p class="lede">Eight questions buyers ask, put to four assistants. Code reads each answer: is the brand named, is a page of the site cited, are the prices and facts right? Where it isn\'t, the reasons come from the crawl, and each reason links to the fix.</p>' +
-      '<div class="ans"><div><div class="card pad"><table class="matrix"><thead><tr><th>Question</th>' + ENG.map(function (e) { return "<th>" + esc(D.engines[e].name) + "</th>"; }).join("") + "</tr></thead><tbody>" + rows + "</tbody></table>" +
-      '<div class="legend"><span><i style="background:var(--hi2)"></i>Cited, correct</span><span><i style="background:#fff1eb"></i>Wrong or stale</span><span><i></i>Named, not linked</span><span><i></i>Not mentioned</span><span><b style="color:var(--expect)" class="mono">FIXED</b> every cause shipped; re-ask after the next crawl</span><span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> move</span></div></div>' +
-      '<div class="grid2" style="margin-top:16px"><div class="card pad"><h3>Answers per assistant</h3><div class="bars">' + bars + "</div></div>" +
-      '<div class="card pad"><h3>Who gets cited instead</h3><div class="bars">' +
-      '<div class="bar"><span>' + esc(D.brand) + '</span><div><s style="width:' + (100 * ours / D.cells.length) + '%;background:var(--cite)"></s></div><b class="mono">' + ours + "</b></div>" +
-      Object.keys(comp).map(function (n) { return '<div class="bar"><span>' + esc(n) + '</span><div><s style="width:' + (100 * comp[n] / D.cells.length) + '%;background:var(--ink2)"></s></div><b class="mono">' + comp[n] + "</b></div>"; }).join("") +
-      '</div><p class="muted" style="font-size:12px;margin:8px 0 0">Answers that cite at least one page, out of ' + D.cells.length + ".</p></div></div></div>" +
-      '<aside class="drawer card pad">' + drawer(cell) + "</aside></div>";
-  }
-  function drawer(c) {
-    var q = D.questions.find(function (x) { return x.id === c.q; }), e = D.engines[c.engine], botOk = D.robots.bots[e.bot];
-    var cites = c.citations.length ? '<ul class="cites">' + c.citations.map(function (u) {
-      var ours = u.indexOf(D.domain) >= 0, p = ours ? (u.slice(D.origin.length) || "/") : null, pg = p && D.pages[p];
-      var note = ours ? (pg ? (pg.chain && pg.chain.length ? "redirects" : pg.status === 200 ? "200" : pg.status) : "not crawled") : "competitor";
-      return '<li class="' + (ours ? "ours" : "") + '"><span>' + (ours ? '<a href="#page' + esc(p) + '">' + esc(u.replace("https://", "")) + "</a>" : esc(u.replace("https://", ""))) + "</span><span>" + esc(note) + "</span></li>";
-    }).join("") + "</ul>" : '<p class="muted">No sources cited.</p>';
-    var causes = c.causes.length ? c.causes.map(function (k) {
-      var fs = k.rule === "missing_page" ? D.fixes.filter(function (f) { return f.target === k.path; }) : fixesFor(k.rule, k.path);
-      var rule = D.rules[k.rule] || {title: "No page for this question", severity: "high"};
-      return '<div class="cause">' + sevPill(rule.severity) + "<div><b>" + esc(rule.title) + '</b><div class="mono" style="font-size:12px;color:var(--ink2)">' + esc(k.text) + "</div>" +
-        (fs.length ? '<div style="margin-top:3px;font-size:12.5px">Fixed by ' + fs.map(fixLink).join(", ") + "</div>" : "") + "</div></div>";
-    }).join("") : '<p class="muted" style="margin:0">Nothing to fix: the answer cites a correct page.</p>';
-    return '<div class="eng"><h2>' + esc(e.name) + '</h2><span class="pill">reads with <b class="mono">' + esc(e.bot) + "</b> " + (botOk ? '<span class="yes">allowed</span>' : '<span class="no">blocked</span>') + "</span></div>" +
-      '<div class="muted" style="font-size:12.5px;margin-bottom:6px">“' + esc(q.text) + "”</div>" +
-      '<div class="bubble">' + answerText(c) + "</div>" + cites +
-      (c.wrong.length ? '<p style="font-size:13px;margin:10px 0 0"><b class="fail">Wrong facts:</b> ' + c.wrong.map(function (w) {
-        return esc(w.fact === "soc2" ? "SOC 2 " + w.said + " (site: " + w.site + ")" : w.fact.replace("price_", "").replace(/^./, function (m) { return m.toUpperCase(); }) + " $" + w.said + " (site: $" + w.site + ")");
-      }).join(", ") + "</p>" : "") +
-      '<h3 style="margin-top:16px">Why · from the crawl</h3>' + causes +
-      (expected(c) ? '<p style="margin:12px 0 0;color:var(--expect);font-size:13px"><b>Every cause is shipped.</b> Assistants refresh on their own schedule: re-ask this question after the next crawl, usually within 2–4 weeks.</p>' : "");
-  }
-
-  /* ---------- site x-ray ---------- */
-  function cls(p) { return p.chain && p.chain.length ? "redirect" : p.status !== 200 ? "error" : (p.robots || "").indexOf("noindex") >= 0 ? "noindex" : ""; }
-  function vSite() {
-    var rem = remaining(), counts = {};
-    rem.forEach(function (f) { counts[f.path] = (counts[f.path] || 0) + 1; });
-    var groups = [["Pages", function (p) { return !/^\/(features|integrations|blog|templates)/.test(p); }], ["Features", function (p) { return /^\/features/.test(p); }],
-      ["Integrations", function (p) { return /^\/integrations/.test(p); }], ["Blog and templates", function (p) { return /^\/(blog|templates)/.test(p); }]];
-    var paths = Object.keys(D.pages).sort();
-    var tree = groups.map(function (g) {
-      return '<div class="grp">' + g[0] + "</div>" + paths.filter(g[1]).map(function (p) {
-        var pg = D.pages[p];
-        return '<a href="#page' + esc(p) + '" class="' + (S.page === p ? "on" : "") + '"><span class="dot ' + cls(pg) + '"></span><span>' + esc(p) + "</span><span class=\"n\">" + (counts[p] || "") + "</span></a>";
-      }).join("");
-    }).join("") + '<div class="grp">Site files</div>' + ["/robots.txt", "/llms.txt"].map(function (p) {
-      return '<a href="#files"><span class="dot ' + (counts[p] ? "error" : "") + '"></span><span>' + p + '</span><span class="n">' + (counts[p] || "") + "</span></a>";
-    }).join("");
-    $("#view").innerHTML = "<h1>Site x-ray</h1><p class=\"lede\">Every URL the crawler reached from the home page and the sitemap, and exactly what a search engine or an AI crawler reads from it. Red numbers are open findings.</p>" +
-      '<div class="xray"><nav class="tree card" aria-label="Pages">' + tree + '</nav><section id="insp">' + inspector(S.page) + "</section></div>";
-  }
-  function inspector(path) {
-    var p = D.pages[path];
-    if (!p) return '<div class="empty">Pick a page on the left.</div>';
-    var fs = remaining().filter(function (f) { return f.path === path; });
-    var head = '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px"><h2 class="mono">' + esc(path) + '</h2><span class="pill">' + (p.chain && p.chain.length ? "redirects" : "HTTP " + p.status) + "</span>" +
-      (p.in_sitemap ? '<span class="pill">in sitemap</span>' : "") + '<span class="pill">' + (p.inlinks || []).length + " internal links in</span>" + (p.depth != null ? '<span class="pill">depth ' + p.depth + "</span>" : '<span class="pill">found only in sitemap</span>') + "</div>";
-    var findings = '<div class="card pad" style="margin-bottom:14px"><h3>Open findings on this URL</h3>' + (fs.length ? fs.map(function (f) {
-      var r = D.rules[f.rule];
-      return '<div class="finding">' + sevPill(f.severity) + "<div><b>" + esc(r.title) + "</b><p>" + esc(f.evidence) + "</p></div><div>" + fixesFor(f.rule, f.path).map(fixLink).join("<br>") + "</div></div>";
-    }).join("") : '<p class="muted" style="margin:0">None. ' + (D.findings.some(function (f) { return f.path === path; }) ? "Everything found here is fixed." : "This page is clean.") + "</p>") + "</div>";
-    if (p.chain && p.chain.length) {
-      return head + findings + '<div class="card pad"><h3>Redirect hops</h3><pre class="code">' + p.chain.map(function (h) { return esc(h.from + "  →  " + h.to + "   (" + h.status + (h.status === 302 ? ", temporary" : "") + ")"); }).join("\n") +
-        "</pre><p class=\"muted\" style=\"margin:8px 0 0\">Linked from: " + esc((p.inlinks || []).join(", ") || "nowhere") + "</p></div>";
     }
-    if (p.status !== 200) return head + findings + '<div class="card pad"><h3>Linked from</h3><p class="mono" style="font-size:12.5px;margin:0">' + esc((p.inlinks || []).join("  ·  ")) + "</p></div>";
-    var t = p.title || "(no title)", d = p.desc || p.lead || "";
-    var serp = '<div class="serp"><div class="u">' + esc(D.domain + (path === "/" ? "" : path.replace(/\//g, " › ").replace(/^ › /, " › "))) + '</div><div class="t">' + esc(t.length > 60 ? t.slice(0, 59) + "…" : t) +
-      '</div><div class="d">' + (p.desc ? "" : '<span class="bad" style="text-decoration:none" title="No meta description: this is page text picked by the engine">No description, engine picks:</span> ') + esc(d.length > 158 ? d.slice(0, 157) + "…" : d) + "</div></div>";
-    var noidx = (p.robots || "").indexOf("noindex") >= 0, canonOther = p.canonical && p.canonical !== D.origin + path;
-    var bots = '<table class="bots"><thead><tr><th>Crawler</th><th>robots.txt</th><th>Can index</th><th>Reads</th></tr></thead><tbody>' + D.bots.map(function (b) {
-      var ok = D.robots.bots[b], js = p.words < 50 && (p.scripts || []).length;
-      return "<tr><td class=\"mono\">" + b + "</td><td>" + (ok ? '<span class="yes">allowed</span>' : '<span class="no">blocked</span>') + "</td><td>" +
-        (!ok ? "—" : noidx ? '<span class="no">noindex</span>' : canonOther ? '<span class="no">canonical elsewhere</span>' : '<span class="yes">yes</span>') + "</td><td>" +
-        (!ok ? "nothing" : js ? '<span class="no">' + p.words + " words (needs JavaScript)</span>" : p.words + " words") + "</td></tr>";
-    }).join("") + "</tbody></table>";
-    var kv = '<dl class="kv"><dt>Title</dt><dd>' + esc(p.title || "—") + " <span class=\"muted\">(" + (p.title || "").length + ')</span></dd><dt>Description</dt><dd>' + esc(p.desc || "—") +
-      (p.desc ? ' <span class="muted">(' + p.desc.length + ")</span>" : "") + "</dd><dt>Meta robots</dt><dd>" + esc(p.robots || "—") + "</dd><dt>Canonical</dt><dd>" + esc(p.canonical || "—") +
-      "</dd><dt>H1</dt><dd>" + (p.h1 || []).map(esc).join("<br>") + (p.h1 && p.h1.length ? "" : "—") + "</dd><dt>hreflang</dt><dd>" + ((p.hreflang || []).map(function (h) { return esc(h[0] + " → " + h[1].replace(D.origin, "")); }).join("<br>") || "—") +
-      "</dd><dt>Weight</dt><dd>" + ((p.page_bytes || 0) / 1e6).toFixed(2) + " MB</dd></dl>";
-    var imgs = (p.imgs || []).length ? '<table class="t"><thead><tr><th>Image</th><th>Size</th><th>Loading</th><th>Width × height</th><th>Alt</th></tr></thead><tbody>' + p.imgs.map(function (i, n) {
-      return '<tr><td class="mono">' + esc(i.src) + (n === 0 ? ' <span class="pill">first</span>' : "") + "</td><td class=\"mono\">" + (i.bytes / 1e6).toFixed(2) + " MB</td><td>" + (i.loading === "lazy" && n === 0 ? '<span class="no">lazy</span>' : esc(i.loading || "eager")) +
-        "</td><td>" + (i.width ? i.width + " × " + i.height : '<span class="no">missing</span>') + "</td><td>" + (i.alt ? esc(i.alt) : '<span class="no">empty</span>') + "</td></tr>";
-    }).join("") + "</tbody></table>" : '<p class="muted" style="margin:0">No images.</p>';
-    var ld = (p.jsonld || []).length ? p.jsonld.map(function (j) {
-      return (j.problems.length ? '<p class="fail" style="margin:0 0 6px;font-size:12.5px">' + esc(j.problems.join("; ")) + "</p>" : '<p class="ok" style="margin:0 0 6px;font-size:12.5px">Valid</p>') + '<pre class="code">' + esc(j.raw) + "</pre>";
-    }).join("<br>") : '<p class="muted" style="margin:0">None.</p>';
-    return head + findings + '<div class="grid2" style="margin-bottom:14px"><div class="card pad"><h3>In a search result</h3>' + serp + '</div><div class="card pad"><h3>Who can read it</h3>' + bots + "</div></div>" +
-      '<div class="grid2"><div class="card pad"><h3>What the HTML says</h3>' + kv + '</div><div class="card pad"><h3>Structured data</h3>' + ld + "</div></div>" +
-      '<div class="card pad" style="margin-top:14px"><h3>Images</h3>' + imgs + "</div>";
+    function fixLinks(items) { var ids = {}; items.forEach(function (f) { fixesFor(f.rule + ":" + f.path).forEach(function (x) { ids[x.id] = x; }); }); return Object.keys(ids).map(function (k) { return '<a href="#fixes/' + k + '">' + (W.S().fix[k].shipped ? "Shipped" : ids[k].ticket ? "Ticket" : "Fix") + "</a>"; }).join("<br>"); }
+    var gs = group(now), shown = gs.filter(function (g) { return UI.sev === "all" || g.severity === UI.sev; });
+    return siteHead("issues") + '<div class="row between" style="margin-bottom:12px"><h2>Health ' + healthScore(now) + " of 100, was " + D.health + '</h2><select data-on="sev" data-f="sev" aria-label="Severity">' + ["all", "high", "medium", "low"].map(function (s) { return '<option value="' + s + '"' + (UI.sev === s ? " selected" : "") + ">" + (s === "all" ? "Every severity" : s.charAt(0).toUpperCase() + s.slice(1)) + "</option>"; }).join("") + "</select></div>" +
+      (shown.length ? '<table class="t"><thead><tr><th style="width:80px">Severity</th><th>Issue</th><th style="width:80px"></th></tr></thead><tbody>' + rows(shown) + "</tbody></table>" : '<p class="empty">Nothing open.</p>') +
+      (done.length ? '<details style="margin-top:20px"><summary>' + done.length + ' fixed since 2 Nov</summary><table class="t" style="margin-top:8px"><tbody>' + rows(group(done)) + "</tbody></table></details>" : "");
   }
-
-  /* ---------- root causes ---------- */
-  function vCauses() {
-    var r = resolved();
-    var list = D.causes.filter(function (g) { return S.sev === "all" || g.severity === S.sev; });
-    var done = function (g) { return g.paths.every(function (p) { return r[key(g.rule, p)]; }); };
-    $("#view").innerHTML = "<h1>Root causes</h1><p class=\"lede\">Findings grouped by rule and template, so one fault in the blog theme is one item, not one per page. Weight is what each cause costs the health score.</p>" +
-      '<div class="filters">' + ["all", "high", "medium", "low"].map(function (s) { return '<button data-sev="' + s + '" class="' + (S.sev === s ? "on" : "") + '">' + (s === "all" ? "All " + D.causes.length : s + " " + D.causes.filter(function (g) { return g.severity === s; }).length) + "</button>"; }).join("") + "</div>" +
-      '<div class="causes">' + list.map(function (g) {
-        var fs = {};
-        g.paths.forEach(function (p) { fixesFor(g.rule, p).forEach(function (f) { fs[f.id] = f; }); });
-        return '<div class="cz card' + (done(g) ? " done" : "") + '"><div class="w">' + g.weight + "<small>weight</small></div><div>" +
-          '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' + sevPill(g.severity) + "<h2>" + esc(g.title) + '</h2><span class="pill mono">' + esc(g.template) + "</span></div>" +
-          '<div class="muted" style="font-size:13px;margin-top:3px">' + esc(g.why) + "</div><ul>" + g.paths.map(function (p, i) { return '<li><a href="#page' + esc(p) + '">' + esc(p) + "</a> · " + esc(g.evidence[i]) + "</li>"; }).join("") + "</ul></div>" +
-          '<div class="fixby">' + (done(g) ? '<b class="ok">Fixed</b><br>' : "<b>Fix</b><br>") + Object.keys(fs).map(function (k) { return fixLink(fs[k]); }).join("<br>") + "</div></div>";
-      }).join("") + "</div>";
-  }
-
-  /* ---------- change set ---------- */
-  function sourceTag(f) {
-    if (f.source === "claude") return '<span class="pill" style="background:var(--hi2)">Drafted by Claude, checked by code</span>';
-    if (f.draft && f.draft.problems && f.draft.problems.length) return '<span class="pill">Built by code · Claude\'s draft held back</span>';
-    return '<span class="pill">Built by code</span>';
-  }
-  function fixCard(f) {
-    var s = S.st[f.id], role = me().role, cls = s.shipped ? " shipped" : s.rejected ? " rejected" : "";
-    var keys = f.ticket ? '<span class="key' + (s.assignee ? " ok" : "") + '">' + (s.assignee ? "Assigned to " + esc(s.assignee) : "Ticket for the " + esc(f.owner === "web" ? "developer" : "writer")) + "</span>" :
-      f.approvals.map(function (r) { return '<span class="key' + (s.approved[r] ? " ok" : "") + '">' + (s.approved[r] ? "✓ " : "") + ROLE[r] + (s.approved[r] ? " · " + esc(D.people[s.approved[r]].name.split(" ")[0]) : "") + "</span>"; }).join("");
-    var btns = "";
-    if (s.shipped) btns = '<span class="ok">Shipped</span>';
-    else if (s.rejected) btns = '<span class="muted">Rejected by ' + esc(D.people[s.rejected.by].name) + ": " + esc(s.rejected.reason) + "</span>";
-    else if (f.ticket) btns = role === "seo" ? '<select data-assign="' + f.id + '" aria-label="Assign"><option value="">Assign to…</option><option>Owen Park (web)</option><option>Rhea Malik (content)</option><option>Agency writer</option></select>' : "";
-    else {
-      if (f.approvals.indexOf(role) >= 0 && !s.approved[role]) btns += '<button class="btn small" data-approve="' + f.id + '">Approve as ' + ROLE[role] + "</button>";
-      if (role === "seo" || role === "web") btns += '<button class="btn small' + (ready(f) ? "" : " ghost") + '" data-ship="' + f.id + '"' + (ready(f) ? "" : ' aria-disabled="true"') + ">Ship to WordPress</button>" +
-        '<details style="display:inline-block"><summary class="btn small ghost" style="list-style:none">Reject…</summary><span style="display:inline-flex;gap:6px;margin-left:6px"><input data-reason="' + f.id + '" placeholder="Why, in a few words" style="border:1px solid var(--line);border-radius:6px;padding:4px 8px;font-size:12.5px;width:200px"><button class="btn small ghost" data-reject="' + f.id + '">Reject</button></span></details>';
-      if (role === "client") btns = '<span class="muted">View only</span>';
-    }
-    var long = function (t) { return t && t.length > 600 ? t.slice(0, 600) + "\n…" : t; };
-    var draft = "";
-    if (f.draft && f.draft.text) {
-      var bad = f.draft.problems.length;
-      draft = '<div class="draftbox' + (bad ? "" : " ok") + '"><b>' + (bad ? (f.ticket ? "Claude's brief, with lines to verify" : "Claude's draft, held back") : "Claude's draft, passed the checks") + ":</b> " +
-        (bad && !f.ticket ? "<s>" + esc(f.draft.text) + "</s>" : esc(f.draft.text)) + (bad ? "<ul style=\"margin:6px 0 0;padding-left:18px\">" + f.draft.problems.map(function (p) { return "<li>" + esc(p) + "</li>"; }).join("") + "</ul>" : "") + "</div>";
-    }
-    var res = f.resolves.length ? '<div style="font-size:12.5px"><b>Proved by re-crawl:</b> resolves ' + f.resolves.map(function (k) { return '<span class="pill mono">' + esc(k[0]) + " " + esc(k[1]) + "</span>"; }).join(" ") + (f.introduces.length ? ' <span class="fail">introduces ' + f.introduces.length + "</span>" : ' <span class="muted">· introduces nothing</span>') + "</div>" : "";
-    var calls = f.payloads.length ? '<details><summary style="cursor:pointer;font-size:12.5px;font-weight:600">' + f.payloads.length + " WordPress call" + (f.payloads.length > 1 ? "s" : "") + '</summary><pre class="code" style="margin-top:6px">' + f.payloads.map(function (c) { return esc(c.method + " " + c.endpoint + "\n" + JSON.stringify(c.body, null, 1)); }).join("\n\n") + "</pre></details>" : "";
-    return '<article class="fx card' + cls + '" id="fx-' + f.id + '"><header><span class="id">' + f.id + "</span><div><h2>" + esc(f.title) + '</h2><div class="mono muted" style="font-size:12px">' + esc(f.target) + '</div></div><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">' + sourceTag(f) + "</div></header>" +
-      '<div class="body"><div class="diff"><div><h3>Now</h3><pre class="code"><span class="del">' + esc(long(f.before)) + '</span></pre></div><div><h3>' + (f.ticket ? "Done when" : "After") + '</h3><pre class="code"><span class="add">' + esc(long(f.after)) + "</span></pre></div></div>" +
-      (f.note ? '<div style="font-size:13px;color:var(--ink2)">' + esc(f.note) + "</div>" : "") + draft + res + calls + "</div><footer>" + keys + '<span style="flex:1"></span>' + btns + "</footer></article>";
-  }
-  function vFixes(focus) {
-    var role = me().role, tabs = {
-      all: function () { return true; },
-      mine: function (f) { return !f.ticket && !S.st[f.id].shipped && !S.st[f.id].rejected && f.approvals.indexOf(role) >= 0 && !S.st[f.id].approved[role]; },
-      ready: function (f) { return ready(f); }, shipped: function (f) { return S.st[f.id].shipped; }, tickets: function (f) { return f.ticket; }};
-    var names = {all: "All", mine: "Needs my approval", ready: "Ready to ship", shipped: "Shipped", tickets: "Tickets"};
-    var list = D.fixes.filter(tabs[S.filter]);
-    var rem = remaining(), h = healthScore(rem), exp = D.cells.filter(expected).length;
-    var openPaths = {};
-    rem.forEach(function (f) { openPaths[f.path] = 1; });
-    $("#view").innerHTML = "<h1>Change set</h1><p class=\"lede\">Every fix was applied to a copy of the site and the copy was crawled again, so “resolves” is measured, not promised. The SEO lead approves each change; anything that can de-index the site also needs the web lead. Shipping sends the WordPress calls once.</p>" +
-      '<div class="filters">' + Object.keys(tabs).map(function (k) { return '<button data-filter="' + k + '" class="' + (S.filter === k ? "on" : "") + '">' + names[k] + " " + D.fixes.filter(tabs[k]).length + "</button>"; }).join("") + "</div>" +
-      '<div class="cs"><div>' + (list.length ? list.map(fixCard).join("") : '<div class="empty">' + (S.filter === "mine" ? "Nothing waits for you as " + esc(me().title) + "." : "Nothing here yet.") + "</div>") + "</div>" +
-      '<aside class="proj"><div class="card pad"><h3>Projection</h3><div><span class="big">' + D.health + '</span><span class="arrow">→</span><span class="big" style="color:var(--cite)">' + h + "</span></div>" +
-      '<p class="muted" style="margin:6px 0 10px;font-size:12.5px">Site health after what has shipped. With every fix: ' + D.after.health + ". The two tickets need a developer and a writer.</p>" +
-      "<div style=\"font-size:13px\"><b>" + exp + "</b> AI answers have every cause fixed. <span class=\"muted\">Assistants re-read on their own schedule; re-ask after the next crawl.</span></div>" +
-      (role !== "client" ? '<div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap"><button class="btn small" data-bulk="approve">Approve all I can</button><button class="btn small ghost" data-bulk="ship">Ship all ready</button></div>' : "") +
-      '</div><div class="card pad"><h3>Still open</h3><div class="mono" style="font-size:12px;line-height:1.7">' + (Object.keys(openPaths).sort().map(function (p) { return '<a href="#page' + esc(p) + '">' + esc(p) + "</a>"; }).join("<br>") || "Nothing.") + "</div></div>" +
-      '<div class="card pad"><h3>Activity</h3><div class="log">' + (S.log.length ? S.log.slice().reverse().map(function (l) { return "<div>" + esc(l) + "</div>"; }).join("") : '<span class="muted">Nothing yet. Approve a fix to start.</span>') + "</div></div></aside></div>";
-    if (focus) { var el = document.getElementById("fx-" + focus); if (el) { el.scrollIntoView({block: "start"}); el.style.outline = "2.5px solid var(--ink)"; } }
-  }
-  function approve(id, quiet) {
-    var f = FX[id], s = S.st[id], p = me();
-    if (f.ticket) return quiet || toast("A ticket is assigned, not approved.");
-    if (f.approvals.indexOf(p.role) < 0) return quiet || toast(p.title + " can't approve this; it needs the " + f.approvals.map(function (r) { return ROLE[r]; }).join(" and ") + ".");
-    if (s.approved[p.role]) return;
-    s.approved[p.role] = S.as;
-    S.log.push(p.name + " approved " + id);
-    if (!quiet) toast(ready(f) ? "Approved. Ready to ship." : "Approved. Still needs the " + f.approvals.filter(function (r) { return !s.approved[r]; }).map(function (r) { return ROLE[r]; }).join(" and ") + ".");
-  }
-  function ship(id, quiet) {
-    var f = FX[id], s = S.st[id], p = me();
-    if (p.role === "client") return quiet || toast("The client can view but not ship.");
-    if (s.shipped) return quiet || toast("Already shipped; nothing sent twice.");
-    if (!ready(f)) return quiet || toast("Not approved yet: needs the " + f.approvals.filter(function (r) { return !s.approved[r]; }).map(function (r) { return ROLE[r]; }).join(" and ") + ".");
-    s.shipped = true;
-    f.payloads.forEach(function (c) { S.log.push(c.method + " " + c.endpoint + "  ← " + id); });
-    S.log.push(p.name + " shipped " + id);
-    if (!quiet) toast("Shipped " + id + ". Resolves " + f.resolves.length + " finding" + (f.resolves.length === 1 ? "" : "s") + ".");
-  }
-
-  /* ---------- files, rules, evals ---------- */
   function vFiles() {
-    var rf = FX["F-robots"], lf = FX["F-llms"], sm = FX["F-sitemap"];
-    var robotsNow = S.st["F-robots"].shipped ? rf.after : D.robots.text;
-    $("#view").innerHTML = "<h1>Files</h1><p class=\"lede\">The files crawlers read before any page. Each change here ships only with both keys.</p>" +
-      '<div class="grid2"><div class="card pad"><h3>robots.txt · ' + (S.st["F-robots"].shipped ? '<span class="ok">fixed</span>' : '<span class="fail">blocks AI search</span>') + '</h3><pre class="code">' + esc(robotsNow) + "</pre>" +
-      '<table class="bots" style="margin-top:10px"><tbody>' + D.bots.map(function (b) { var ok = S.st["F-robots"].shipped || D.robots.bots[b]; return '<tr><td class="mono">' + b + "</td><td>" + (ok ? '<span class="yes">may crawl</span>' : '<span class="no">blocked</span>') + "</td></tr>"; }).join("") + "</tbody></table>" +
-      '<p style="font-size:12.5px;margin:10px 0 0">' + esc(rf.note) + '</p></div><div class="card pad"><h3>llms.txt · ' + (S.st["F-llms"].shipped ? '<span class="ok">published</span>' : "generated, not published") + "</h3>" +
-      '<pre class="code" style="max-height:420px">' + esc(D.after.llms_txt) + '</pre><p style="font-size:12.5px;margin:10px 0 0">' + esc(lf.note) + "</p></div></div>" +
-      '<div class="card pad" style="margin-top:14px"><h3>sitemap.xml</h3><table class="t"><thead><tr><th>URL</th><th>Crawled as</th><th></th></tr></thead><tbody>' + D.sitemap.map(function (p) {
-        var pg = D.pages[p], bad = pg && ((pg.chain && pg.chain.length) || pg.status !== 200 || (pg.robots || "").indexOf("noindex") >= 0);
-        var what = !pg ? "not reached" : pg.chain && pg.chain.length ? "redirects to " + pg.final : (pg.robots || "").indexOf("noindex") >= 0 ? "noindex" : "HTTP " + pg.status;
-        var fixed = bad && ((pg.chain && pg.chain.length && S.st["F-sitemap"].shipped) || ((pg.robots || "").indexOf("noindex") >= 0 && S.st["F-noindex"].shipped));
-        return '<tr><td class="mono"><a href="#page' + esc(p) + '">' + esc(p) + "</a></td><td>" + esc(what) + "</td><td>" + (bad ? (fixed ? '<span class="ok">fixed</span>' : '<span class="fail">shouldn\'t be listed</span>') : "") + "</td></tr>";
+    var open = W.open();
+    return siteHead("files") + '<div class="cols"><section><h3>robots.txt</h3><pre>' + esc(D.robots.text) + '</pre><table class="t small" style="margin-top:12px"><tbody>' + D.bots.map(function (b) { return '<tr><td class="mono">' + esc(b) + '</td><td class="num">' + (D.robots.bots[b] ? "May read the site" : '<span class="fail">Blocked</span>') + "</td></tr>"; }).join("") + "</tbody></table></section>" +
+      "<section><h3>llms.txt" + (W.S().fix["F-llms"].shipped ? "" : ", not published") + "</h3><pre>" + esc(D.llms_txt) + "</pre></section>" +
+      '<section class="wide"><h3>sitemap.xml</h3><table class="t small"><thead><tr><th>Page</th><th>Read as</th></tr></thead><tbody>' + D.sitemap.map(function (p) {
+        var g = D.pages[p], bad = open.indexOf("sitemap_entry:" + p) >= 0 || (g && (g.robots || "").indexOf("noindex") >= 0), what = !g ? "Not reached" : g.chain && g.chain.length ? "Redirects to " + g.final : (g.robots || "").indexOf("noindex") >= 0 ? "Noindex" : g.status === 200 ? "OK" : "HTTP " + g.status;
+        return "<tr><td>" + pageLink(p) + "</td><td>" + (bad ? '<span class="fail">' + esc(what) + "</span>" : esc(what)) + "</td></tr>";
+      }).join("") + "</tbody></table></section></div>";
+  }
+  function vCrawls() {
+    var S = W.S(), all = S.crawls.slice().reverse().concat(D.crawls), names = {baseline: "First audit", weekly: "Weekly", verify: "After shipping", confirm: "Requested", manual: "Requested"};
+    function what(keys) { return keys.map(function (k) { var x = causeText(k); return '<div class="small">' + esc(x.title) + " " + pageLink(x.path) + "</div>"; }).join(""); }
+    return siteHead("crawls") + (D.alerts.length ? '<section style="margin-bottom:24px"><h2>Alerts</h2><table class="t"><thead><tr><th>Raised</th><th>What changed</th><th class="hide-s">Answers at risk</th><th>Closed</th></tr></thead><tbody>' + D.alerts.map(function (a) {
+      return '<tr><td class="nw">' + esc(a.raised) + "</td><td>" + esc(a.change) + '</td><td class="hide-s">' + a.at_risk + "</td><td>" + (a.resolved ? esc(a.resolved) : '<span class="fail">Open</span>') + "</td></tr>";
+    }).join("") + "</tbody></table></section>" : "") + '<h2>Crawls</h2><div class="scroll"><table class="t"><thead><tr><th>Run</th><th class="hide-s">Why</th><th class="num">Health</th><th>New</th><th>Gone</th></tr></thead><tbody>' + all.map(function (c) {
+      return '<tr><td class="nw">' + esc(c.at) + '</td><td class="hide-s">' + esc(names[c.reason] || c.reason) + '</td><td class="num">' + c.health + "</td><td>" + (c["new"].length ? what(c["new"]) : "") + "</td><td>" + (c.gone.length > 3 ? "<details><summary>" + c.gone.length + " issues</summary>" + what(c.gone) + "</details>" : what(c.gone)) + "</td></tr>";
+    }).join("") + "</tbody></table></div>";
+  }
+
+  /* ---------- fixes ---------- */
+  function stateOf(f) {
+    var S = W.S(), s = S.fix[f.id], lock = W.locked()[f.id];
+    if (s.shipped) return {k: "shipped", text: (f.ticket ? "Done " : "Shipped ") + s.at};
+    if (s.rejected) return {k: "rejected", text: "Rejected"};
+    if (W.openFixes().indexOf(f) < 0) return {k: "shipped", text: "Already clear"};
+    if (f.ticket) return s.assignee ? {k: "tickets", text: s.assignee.split(" ")[0] + " has it"} : {k: "tickets", text: "Unassigned"};
+    if (lock) return {k: "wait", text: "Waits for " + lock, lock: lock};
+    if (W.ready(f)) return {k: "ready", text: "Ready to ship"};
+    return {k: "wait", text: "Needs " + f.approvals.filter(function (r) { return !s.approved_by[r]; }).map(function (r) { return ROLE[r]; }).join(", ")};
+  }
+  function canApprove(f) { var s = W.S().fix[f.id]; return !f.ticket && !s.shipped && !s.rejected && f.approvals.indexOf(W.me().role) >= 0 && !s.approved_by[W.me().role]; }
+  function planned(p) { return [].concat.apply([], p.steps.map(function (s) { return s.fixes; })).concat(p.rest); }
+  function planOut() {
+    var S = W.S(), p = W.plan(S.hours), ids = planned(p), left = Math.round((S.hours - p.hours - p.rest_hours) * 100) / 100;
+    var ready = ids.filter(function (i) { return stateOf(W.FX[i]).k === "ready"; }), mine = ids.filter(function (i) { return canApprove(W.FX[i]); });
+    var go = ready.length && may("ship") ? btn("Ship " + ready.length, "shipmany:" + ready.join(",")) : mine.length ? btn("Approve " + mine.length, "approvemany:" + mine.join(",")) : "";
+    function seg(fixes, h, gain, cls) { return '<button type="button" class="' + cls + '" style="flex:' + h + ' 1 124px" data-do="go:fixes/' + fixes[0] + '" title="' + esc(fixes.map(function (i) { return W.FX[i].title; }).join("\n")) + '"><b>' + esc(fixes.map(function (i) { return W.FX[i].title; }).join(" + ")) + "</b>" + (gain ? "+" + num(gain) + ", " : "Site health, ") + hrs(h) + "</button>"; }
+    return {go: go, sum: "<h2>" + (p.gain >= 0.5 ? "+" + num(p.gain) + " correct answers a month" : "No fix in this time wins answers") + "</h2><p class=\"mute\">" + num(p.now) + " a month now" + (p.stuck.length ? "; " + plural(p.stuck.length, "answer") + " wait for an experiment" : "") + "</p>",
+      track: p.steps.map(function (s) { return seg(s.fixes, s.hours, s.gain, ""); }).join("") + p.rest.map(function (i) { return seg([i], W.FX[i].hours, 0, "rest"); }).join("") + (left > 0 ? '<div class="left" style="flex:' + left + ' 1 72px">' + hrs(left) + " free</div>" : "")};
+  }
+  var GROUPS = [["ready", "Ready to ship"], ["wait", "Waiting"], ["tickets", "Tickets"], ["rejected", "Rejected"], ["shipped", "Shipped"]];
+  function vFixes(arg) {
+    var S = W.S(), by = {}, all = W.plan(400), o = planOut();
+    D.fixes.forEach(function (f) { var k = stateOf(f).k; (by[k] = by[k] || []).push(f); });
+    var on = W.FX[arg] || W.FX[planned(W.plan(S.hours))[0]] || (by.ready || by.wait || by.tickets || by.shipped)[0], mineN = D.fixes.filter(canApprove).length;
+    function row(f) {
+      var st = stateOf(f), g = all.part[f.id];
+      return '<button type="button" class="fixrow' + (f === on ? " on" : "") + '" data-f="' + f.id + '" data-do="go:fixes/' + f.id + '"><span><b>' + esc(f.title) + '</b><br><span class="mono mute">' + esc(f.target) + '</span></span><span class="num">' + (g ? "+" + num(g) : "") + '</span><span class="num">' + (st.k === "shipped" ? "" : hrs(f.hours)) + "</span><span>" + esc(st.text) + "</span></button>";
+    }
+    return head("Fixes", mineN ? '<span class="mute">' + mineN + " need your approval</span>" : "") +
+      '<section class="plan" aria-label="Plan"><div class="top"><label>Hours available: <b id="hoursnow">' + S.hours + '</b><input type="range" id="hours" min="1" max="40" step="1" value="' + S.hours + '"></label><div id="plansum">' + o.sum + '</div><div id="plango">' + o.go + '</div></div><div class="track" id="plantrack">' + o.track + "</div></section>" +
+      '<div class="split' + (W.FX[arg] ? " show" : "") + '"><div class="list"><div class="fixrow fixhead"><span></span><span class="num" title="Correct answers a month this fix helps win back">Answers</span><span class="num">Effort</span><span></span></div>' + GROUPS.filter(function (g) { return by[g[0]]; }).map(function (g) {
+        var l = by[g[0]].slice().sort(function (a, b) { return (all.part[b.id] || 0) - (all.part[a.id] || 0); });
+        return "<h2>" + g[1] + "</h2>" + l.map(row).join("");
+      }).join("") + "</div>" + fixPanel(on, all) + "</div>";
+  }
+  function fixPanel(f, all) {
+    var S = W.S(), s = S.fix[f.id], st = stateOf(f), a = "", role = W.me().role;
+    if (st.k === "rejected") a = "<p>" + esc(first(s.rejected.by)) + ": " + esc(s.rejected.reason) + '</p><div class="row" style="margin-top:8px">' + btn("Reopen", "reopen:" + f.id, {quiet: true, off: may("ship") ? "" : "Only the leads reopen fixes"}) + "</div>";
+    else if (st.k === "shipped") a = "<p>" + esc(st.text) + (s.by && !f.ticket ? " by " + esc(first(s.by)) : "") + (s.verified ? ". Verified by crawl " + esc(s.verified) : "") + ".</p>";
+    else if (f.ticket) a = '<label class="row">Assign to <select data-on="assign:' + f.id + '" data-f="assign"' + (may("assign") ? "" : " disabled") + ">" + ["", "Owen Park", "Rhea Malik"].map(function (n) { return '<option value="' + n + '"' + (s.assignee === n || (n && s.assignee && s.assignee.indexOf(n) === 0) ? " selected" : "") + ">" + (n || "Nobody") + "</option>"; }).join("") + "</select></label>";
+    else {
+      var why = st.lock ? st.lock + " is still measuring answers this would change" : !W.ready(f) ? st.text : may("ship") ? "" : "Only the leads ship";
+      a = '<div class="row">' + (canApprove(f) ? btn("Approve", "approve:" + f.id) : "") + btn("Ship", "ship:" + f.id, {off: why, quiet: canApprove(f)}) + btn("Test it", "go:experiments/new/" + f.id, {quiet: true}) + "</div>" +
+        '<p class="small mute" style="margin-top:8px">' + f.approvals.map(function (r) { return ROLE[r] + ": " + (s.approved_by[r] ? "approved by " + esc(first(s.approved_by[r])) : "waiting"); }).join("<br>") + (st.lock ? "<br>" + esc(why) + "." : "") + "</p>" +
+        (role === "seo" || role === "web" ? '<details style="margin-top:8px"><summary>Reject</summary><form class="row" style="margin-top:8px" data-form="reject:' + f.id + '"><input type="text" id="reason" aria-label="Reason" placeholder="Reason" maxlength="200"><button class="btn quiet" type="submit">Reject</button></form></details>' : "");
+    }
+    var wins = CELLS.filter(function (c) { return f.clears.some(function (k) { return D.panel.bases[c].indexOf(k) >= 0; }); }), extra = [];
+    all.steps.forEach(function (x) { if (x.fixes.indexOf(f.id) >= 0) extra = x.fixes.filter(function (i) { return i !== f.id; }); });
+    var dr = f.draft && f.draft.text ? f.draft : null;
+    return '<aside class="panel" aria-label="Fix" tabindex="-1">' + closer("fixes") + "<h2>" + esc(f.title) + '</h2><p style="margin-bottom:12px">' + pageLink(f.target) + ' <span class="mute">' + f.id + "</span></p>" + a +
+      "<section><h3>Now</h3><pre class=\"was\">" + esc(f.before || "Nothing") + "</pre><h3 style=\"margin-top:12px\">" + (f.ticket ? "Done when" : "After") + "</h3><pre class=\"now\">" + esc(f.after || "Nothing") + "</pre>" + (f.note ? '<p class="small mute" style="margin-top:8px">' + esc(f.note) + "</p>" : "") + "</section>" +
+      (dr && dr.problems.length ? "<section><h3>" + (f.ticket ? "Brief, with lines to check" : "Model draft held back") + "</h3><p>" + esc(dr.text) + '</p><ul class="why small fail">' + dr.problems.map(function (p) { return "<li>" + esc(p) + "</li>"; }).join("") + "</ul></section>" : "") +
+      (wins.length ? "<section><h3>Answers it reaches</h3>" + map(wins, null, {}) + (extra.length ? '<p class="small" style="margin-top:8px">Pays off with ' + extra.map(function (i) { return '<a href="#fixes/' + i + '">' + i + "</a>"; }).join(", ") + ".</p>" : "") + "</section>" : "") +
+      (f.resolves.length ? "<section><h3>Clears</h3><ul class=\"small\">" + f.resolves.map(function (k) { return "<li>" + esc(D.rules[k[0]].title) + " " + pageLink(k[1]) + "</li>"; }).join("") + "</ul></section>" : "") +
+      (f.payloads.length ? "<section><details><summary>" + plural(f.payloads.length, "request") + "</summary><pre style=\"margin-top:8px\">" + esc(f.payloads.map(function (c) { return c.method + " " + c.endpoint + "\n" + JSON.stringify(c.body, null, 1); }).join("\n\n")) + "</pre></details></section>" : "") + "</aside>";
+  }
+
+  /* ---------- experiments ---------- */
+  function map(treated, control, out) {
+    return '<table class="map"><thead><tr><th></th>' + ENG.map(function (e) { return '<th scope="col">' + eng(e).split(" ")[0] + "</th>"; }).join("") + "</tr></thead><tbody>" + D.questions.map(function (q) {
+      return '<tr><th scope="row">' + esc(q.short) + "</th>" + ENG.map(function (e) {
+        var c = q.id + "|" + e, k = treated.indexOf(c) >= 0 ? "tr" : control && control.indexOf(c) >= 0 ? "co" : out[c] ? "ex" : "", t = {tr: "Measured", co: "Compared with", ex: "Left out: " + out[c]}[k] || "";
+        return '<td class="' + k + '"' + (t ? ' title="' + esc(t) + '"' : "") + '><span class="skip">' + t + "</span></td>";
+      }).join("") + "</tr>";
+    }).join("") + "</tbody></table>";
+  }
+  var SWATCH = '<div class="key"><span><i class="c"></i>Measured</span><span><i style="background:#c9d1c6"></i>Compared with</span><span><i style="background:repeating-linear-gradient(135deg,#fcfdf9 0 3px,#cfd6c8 3px 4px)"></i>Left out</span></div>';
+  function outOf(xs) { var o = {}; xs.forEach(function (x) { o[x.cell] = x.why; }); return o; }
+  function reasons(xs) {
+    var by = {};
+    xs.forEach(function (x) { (by[x.why] = by[x.why] || []).push(x.cell); });
+    return Object.keys(by).length ? '<details style="margin-top:12px"><summary>' + plural(xs.length, "answer") + ' left out</summary><ul class="why small">' + Object.keys(by).map(function (w) { return "<li>" + esc(w.charAt(0).toUpperCase() + w.slice(1)) + ': <span class="mute">' + esc(by[w].map(nameOf).join("; ")) + "</span></li>"; }).join("") + "</ul></details>" : "";
+  }
+  var SAY = {worked: "Worked", hurt: "Hurt", "no effect": "No effect found", running: "Running", stopped: "Stopped", invalid: "Cannot be read"};
+  function vExperiments(arg) {
+    var S = W.S(), xs = S.exps.slice().reverse(), isNew = arg.indexOf("new") === 0, on = xs.filter(function (x) { return x.id === arg; })[0] || xs[0];
+    var nav = xs.map(function (x) {
+      var r = W.analyse(x);
+      return '<a href="#experiments/' + x.id + '" data-f="' + x.id + '" style="font-family:var(--sans);font-size:14px"' + (!isNew && x === on ? ' aria-current="page"' : "") + "><span>" + esc(x.fixes.map(function (i) { return W.FX[i].title; }).join(" + ")) + "<br><span class=\"small\">" + SAY[r.verdict] + (r.effect !== null && r.verdict !== "running" && r.verdict !== "stopped" ? ", " + pts(r.effect) + " points" : r.verdict === "running" ? ", decides " + W.label(W.isoOf(x.decide)) : "") + "</span></span></a>";
+    }).join("");
+    return head("Experiments", '<span class="push">' + (isNew ? "" : btn("New experiment", "go:experiments/new")) + "</span>") + '<div class="site"><nav class="tree" aria-label="Experiments">' + nav + "</nav><div>" + (isNew ? newExperiment(arg.split("/")[1]) : experiment(on)) + "</div></div>";
+  }
+  function chartWidth() { var v = view.clientWidth || 900; return window.innerWidth <= 760 ? v - 32 : window.innerWidth <= 1180 ? v - 316 : Math.min(980, v - 376); }
+  function experiment(x) {
+    var r = W.analyse(x), all = W.weeks().filter(function (w) { return w.ts <= (x.ended || x.decide + 86400); }), S = W.S();
+    var tr = r.cells.filter(function (c) { return c.treated; }).map(function (c) { return c.cell; }), co = r.cells.filter(function (c) { return !c.treated; }).map(function (c) { return c.cell; });
+    function avg(cs) { return all.map(function (w) { return cs.length ? cs.reduce(function (s, c) { return s + w.cells[c][0] / w.cells[c][1]; }, 0) / cs.length : null; }); }
+    var over = r.verdict !== "running" && r.verdict !== "stopped" && r.verdict !== "invalid", h = "<h2>" + esc(x.fixes.map(function (i) { return W.FX[i].title; }).join(" + ")) + '</h2><p class="mute">' + x.id + ", started " + x.at + " by " + esc(first(x.by)) + ", " + (x.ended ? "stopped " + W.label(W.isoOf(x.ended)) : (S.now >= x.decide ? "decided " : "decides ") + W.label(W.isoOf(x.decide))) + "</p>";
+    h += '<p style="margin:16px 0 4px" class="big">' + SAY[r.verdict] + (over ? ", " + pts(r.effect) + " points" : "") + "</p>";
+    if (over) h += "<p>Between " + (pts(r.low) || 0) + " and " + (pts(r.high) || 0) + " points. A gap this large by chance: " + (r.p < 0.001 ? "less than 1 in 1,000" : pc(r.p) + " in 100") + ".</p>";
+    else if (r.verdict === "running") h += '<p class="row">' + (r.effect === null ? "No assistant has read the change twice yet." : "Waiting for two readings from " + (list(r.waiting.map(eng)) || "every assistant") + ".") + btn("Stop", "stop:" + x.id, {quiet: true, off: may("experiment") ? "" : "Only the leads stop experiments"}) + "</p>";
+    var marks = [{ts: x.started, text: "Shipped " + x.at, short: "Shipped"}];
+    h += '<div style="margin:16px 0 0;max-width:980px">' + chart({w: Math.max(300, chartWidth()), h: 240, weeks: all, marks: marks, label: "Correct answers by week, measured and compared", lines: [{values: avg(co), color: "#7d8b83", dash: true}, {values: avg(tr), color: "#14573a"}]}) + "</div>" +
+      '<div class="key" style="margin-top:4px"><span><svg width="24" height="8" aria-hidden="true"><line x1="0" x2="24" y1="4" y2="4" stroke="#14573a" stroke-width="2"/></svg> ' + plural(tr.length, "measured answer") + '</span><span><svg width="24" height="8" aria-hidden="true"><line x1="0" x2="24" y1="4" y2="4" stroke="#7d8b83" stroke-width="2" stroke-dasharray="5 4"/></svg> ' + co.length + " to compare with</span></div>";
+    return h + '<div style="margin-top:24px">' + map(tr, co, outOf(r.excluded)) + SWATCH + reasons(r.excluded) + "</div>";
+  }
+  function newExperiment(id) {
+    var S = W.S(), can = W.openFixes().filter(function (f) { return !f.ticket; });
+    if (!can.length) return '<p class="empty">Every fix has shipped. There is nothing left to test.</p>';
+    var gain = W.plan(400).part, f = W.FX[id] && can.indexOf(W.FX[id]) >= 0 ? W.FX[id] : can.slice().sort(function (a, b) { return (gain[b.id] || 0) - (gain[a.id] || 0); })[0], d = W.design([f.id]), st = stateOf(f);
+    var decide = W.S().now + (d.decide_days - 7) * 86400, off = d.problem || (!may("experiment") ? "Only the leads start experiments" : st.lock ? "It would disturb " + st.lock : st.k !== "ready" ? st.text : "");
+    var noon = Math.floor(decide / 86400) * 86400 + 43200;
+    while (noon < decide || new Date(noon * 1000).getUTCDay() !== 1) noon += 86400;
+    return '<h2>New experiment</h2><div class="row" style="margin:12px 0"><select data-on="expfix" data-f="expfix" aria-label="Fix to test">' + can.map(function (x) { return '<option value="' + x.id + '"' + (x === f ? " selected" : "") + ">" + esc(x.title) + "</option>"; }).join("") + "</select>" + btn("Ship and measure", "start:" + f.id, {off: off}) + "</div>" +
+      (off ? "<p>" + esc(off) + (/[.]$/.test(off) ? "" : ".") + (st.k === "wait" && !d.problem ? ' <a href="#fixes/' + f.id + '">Open the fix</a>' : "") + "</p>" : "") +
+      (d.problem ? "" : '<dl class="kv" style="margin:12px 0 20px;grid-template-columns:200px 1fr"><dt>Decides</dt><dd>' + W.label(W.isoOf(noon), true) + '</dd><dt title="Found four times out of five">Smallest effect it can find</dt><dd>' + pc(d.detectable) + " points</dd><dt>Until then</dt><dd>Fixes that touch these answers wait</dd></dl>") +
+      map(d.treated, d.control, outOf(d.excluded)) + SWATCH + reasons(d.excluded);
+  }
+
+  /* ---------- settings ---------- */
+  var SET_TABS = [["settings", "Sampling"], ["jobs", "Jobs"], ["access", "Access"], ["audit", "Audit log"], ["rules", "Rules"], ["evals", "Checks"]];
+  function denied(what) { return '<p class="empty">' + esc(first(W.S().as)) + " can't open " + what + ". Iris Novak gives access.</p>"; }
+  function vSettings(which) {
+    var S = W.S(), O = D.ops, h = head("Settings", tabs(SET_TABS, which, "Settings")), ed = may("settings");
+    if (which === "settings") {
+      return h + '<form data-form="settings" class="stack2" style="max-width:720px"><dl class="kv" style="grid-template-columns:200px 1fr;align-items:center"><dt><label for="runs">Times each question is asked</label></dt><dd><input type="number" id="runs" min="5" max="50" value="' + S.runs + '"' + (ed ? "" : " disabled") + '></dd><dt>Site crawl</dt><dd>Monday ' + ("0" + O.settings.crawl_hour).slice(-2) + ":00, and " + O.settings.verify_after_min + " minutes after shipping</dd><dt>Questions asked</dt><dd>Monday " + O.settings.poll_hour + ":00</dd><dt>Alerts</dt><dd>" + esc(O.settings.alert_channel) + "</dd></dl>" +
+        '<table class="t"><thead><tr><th>Question</th><th class="num">Asked a month</th></tr></thead><tbody>' + D.questions.map(function (q) { return "<tr><td>" + esc(q.text) + '</td><td class="num"><input type="number" min="0" max="1000000" data-ask="' + q.id + '" aria-label="' + esc(q.text) + ', asked a month" style="width:104px;text-align:right" value="' + S.asks[q.id] + '"' + (ed ? "" : " disabled") + "></td></tr>"; }).join("") + "</tbody></table>" +
+        (ed ? '<button class="btn" type="submit">Save</button>' : '<p class="mute">Only the admin changes these.</p>') + "</form>";
+    }
+    if (which === "jobs") {
+      if (!may("ops")) return h + denied("jobs");
+      var kinds = {"crawl.run": "Crawl", "answers.poll": "Ask", "fix.ship": "Ship", notify: "Notify"}, bad = O.jobs.filter(function (j) { return j.error; }), rest = O.jobs.filter(function (j) { return !j.error; });
+      var table = function (js) { return '<div class="scroll"><table class="t"><thead><tr><th>Queued</th><th>Job</th><th class="num">Attempts</th><th>State</th></tr></thead><tbody>' + js.map(function (j) { return '<tr><td class="nw">' + esc(j.at) + "</td><td>" + (kinds[j.kind] || esc(j.kind)) + " " + esc(D.engines[j.what] ? eng(j.what) : j.what) + (j.error ? '<br><span class="small mute">' + esc(j.error) + "</span>" : "") + '</td><td class="num">' + j.attempts + "</td><td>" + (j.status === "done" ? "Done" : '<span class="fail">' + esc(j.status) + "</span>") + "</td></tr>"; }).join("") + "</tbody></table></div>"; };
+      return h + (bad.length ? "<h2>Failed, then recovered</h2>" + table(bad) : "") + '<h2 style="margin-top:20px">Last 20</h2>' + table(rest.slice(0, 20));
+    }
+    if (which === "access") {
+      var names = {"crawl.run": "Run a crawl", "fix.approve": "Approve a fix", "fix.ship": "Ship a fix", "ticket.assign": "Assign a ticket", "errors.manage": "Retry failed jobs", "settings.edit": "Change settings", read: "Read results", "ops.read": "Read jobs and the audit log", "experiment.run": "Run an experiment", "fact.change": "Change a fact", "correction.send": "Send a correction"};
+      return h + '<div class="cols"><section class="scroll"><h2>Roles</h2><table class="t"><thead><tr><th></th>' + O.roles.roles.map(function (r) { return "<th>" + esc(r) + "</th>"; }).join("") + "</tr></thead><tbody>" + Object.keys(O.roles.actions).map(function (a) { return "<tr><td>" + (names[a] || esc(a)) + "</td>" + O.roles.actions[a].map(function (v) { return "<td>" + (v ? "Yes" : '<span class="mute">No</span>') + "</td>"; }).join("") + "</tr>"; }).join("") + "</tbody></table></section>" +
+        '<section><h2>Connections</h2><table class="t"><thead><tr><th>Service</th><th>Mode</th><th class="num">Calls</th></tr></thead><tbody>' + O.integrations.map(function (i) { return "<tr><td>" + esc(i.name) + '<br><span class="mono mute">' + esc(i.env.join(", ")) + "</span></td><td>" + (i.mode === "mock" ? "Simulated" : esc(i.mode)) + '</td><td class="num">' + num(i.calls) + "</td></tr>"; }).join("") + "</tbody></table></section></div>";
+    }
+    if (which === "audit") {
+      if (!may("ops")) return h + denied("the audit log");
+      return h + '<h2 style="margin-bottom:8px">' + (O.verify.ok ? "The chain is intact" : '<span class="fail">The chain is broken</span>') + '</h2><div class="scroll"><table class="t"><thead><tr><th>When</th><th>Who</th><th>What</th><th style="min-width:190px">On</th><th class="hide-s">Hash</th></tr></thead><tbody>' + S.log.concat(O.audit).slice(0, 120).map(function (a) {
+        return '<tr><td class="nw">' + esc(a.at) + "</td><td>" + esc(D.people[a.actor] ? first(a.actor) : a.actor === "scheduler" || a.actor === "system" ? "System" : a.actor) + "</td><td>" + esc(a.action.replace(/[._]/g, " ")) + (a.detail ? '<br><span class="small mute">' + esc(a.detail) + "</span>" : "") + '</td><td class="mono" style="overflow-wrap:anywhere">' + esc(a.target) + '</td><td class="mono mute hide-s">' + esc(a.hash || "This session") + "</td></tr>";
       }).join("") + "</tbody></table></div>";
-  }
-  function vRules() {
-    var by = {high: [], medium: [], low: []};
-    Object.keys(D.rules).forEach(function (k) { by[D.rules[k].severity].push(k); });
-    $("#view").innerHTML = "<h1>Rules</h1><p class=\"lede\">What the audit checks, decided by code from the crawl. The model never decides a finding.</p>" +
-      '<div class="grid2"><div class="card pad"><h3>How the health score works</h3><p style="margin:0;font-size:13.5px">Each root cause costs 8 (high), 4 (medium) or 1 (low), plus a quarter of that for each extra page it hits. Health = 100 × 60 ÷ (60 + total cost). The page and Python compute it with the same formula, checked by a test.</p></div>' +
-      '<div class="card pad"><h3>How an AI answer is judged</h3><p style="margin:0;font-size:13.5px"><b>Cited, correct</b>: links a page of the site, states no fact that contradicts it and doesn\'t cite a stale or redirecting page. <b>Wrong</b>: cites a stale page or states a wrong price or certification. <b>Named</b>: mentions the brand without a link. Causes come from the crawler blocks, the findings on the page the question should land on, and missing pages.</p></div></div>' +
-      ["high", "medium", "low"].map(function (s) { return '<div class="card pad" style="margin-top:14px"><h3>' + s + '</h3><table class="t"><tbody>' + by[s].map(function (k) { return '<tr><td class="mono" style="width:190px">' + k + "</td><td><b>" + esc(D.rules[k].title) + "</b><br><span class=\"muted\">" + esc(D.rules[k].why) + "</span></td></tr>"; }).join("") + "</tbody></table></div>"; }).join("");
-  }
-  function vEvals() {
-    var E = D.evals, found = E.recall.filter(function (r) { return r.found; }).length;
-    var row = function (ok, a, b) { return "<tr><td>" + a + "</td><td>" + (b || "") + '</td><td class="' + (ok ? "ok" : "fail") + '">' + (ok ? "pass" : "fail") + "</td></tr>"; };
-    $("#view").innerHTML = "<h1>Evals</h1><p class=\"lede\">Faults were planted in the synthetic site on purpose. The audit must find every one, flag nothing on the clean control pages, catch the wrong facts in AI answers and the bad drafts, and the workflow guardrails must hold. CI runs these on every push. Overall: <b class=\"" + (E.ok ? "ok" : "fail") + "\">" + (E.ok ? "pass" : "fail") + "</b></p>" +
-      '<div class="grid2"><div class="card pad"><h3>Planted faults found · ' + found + " of " + E.recall.length + '</h3><table class="t"><tbody>' + E.recall.map(function (r) { return row(r.found, '<span class="mono">' + esc(r.rule) + "</span>", '<a class="mono" href="#page' + esc(r.path) + '">' + esc(r.path) + "</a>"); }).join("") + "</tbody></table></div>" +
-      '<div><div class="card pad"><h3>Clean control pages</h3><table class="t"><tbody>' + E.control.map(function (c) { return row(!c.findings.length, '<span class="mono">' + esc(c.path) + "</span>", c.findings.length ? esc(c.findings.join(", ")) : "no findings"); }).join("") +
-      row(!E.false_positives.length, "Findings outside the planted list", E.false_positives.length ? esc(JSON.stringify(E.false_positives)) : "none") + "</tbody></table></div>" +
-      '<div class="card pad" style="margin-top:14px"><h3>AI answer checks</h3><table class="t"><tbody>' + E.answers.map(function (a) { return row(a.ok, esc(a.case)); }).join("") + "</tbody></table></div>" +
-      '<div class="card pad" style="margin-top:14px"><h3>Draft checks</h3><table class="t"><tbody>' + E.drafts.map(function (a) { return row(a.ok, esc(a.case)); }).join("") + "</tbody></table></div>" +
-      '<div class="card pad" style="margin-top:14px"><h3>Workflow guardrails</h3><table class="t"><tbody>' + E.guards.map(function (g) { return row(g.held, esc(g.guard)); }).join("") + "</tbody></table></div></div></div>";
-  }
-
-  /* ---------- the service: a month of monitoring (sightline/service.py demo_run) ---------- */
-  function vMonitor() {
-    var V = D.svc, U = V.users, weeks = Object.keys(V.share), last = weeks[weeks.length - 1], first = weeks[0];
-    var tot = function (w) { return ENG.reduce(function (a, e) { return a + (V.share[w][e] || 0); }, 0); };
-    var n = D.questions.length, all = n * ENG.length, crawls = V.crawls, lastC = crawls[crawls.length - 1], al = V.alerts[0];
-    var who = function (u) { return U[u] ? U[u].name : (u || "scheduler"); };
-    var qText = function (id) { return D.questions.filter(function (q) { return q.id === id; })[0].text; };
-    var h = "<h1>Monitoring</h1><p class=\"lede\">The month after the audit, as the service ran it. Fixes shipped on 3 December after their approvals; a crawl every Monday checks they still hold and catches anything that breaks; the buyer questions go to every assistant again each week, and code reads the answers.</p>";
-    h += '<div class="kpis">' + [
-      [Math.round(100 * tot(first) / all) + "% → " + Math.round(100 * tot(last) / all) + "%", "answers citing a correct page, " + first + " to " + last],
-      [crawls[0].health + " → " + lastC.health, "site health, baseline to last crawl"],
-      [V.shipped.filter(function (s) { return s.status === "holding"; }).length + " of " + V.shipped.length, "shipped fixes still holding"],
-      [al ? "3 h 30 min" : "none", "drift alert, raised to closed"],
-      [Object.keys(V.tickets).length, "tickets left for people"]
-    ].map(function (k) { return '<div class="card kpi"><b>' + esc(k[0]) + "</b><span>" + esc(k[1]) + "</span></div>"; }).join("") + "</div>";
-    // share table: engine x week
-    h += '<div class="grid2 wide"><div class="card pad"><h3>Answers citing a correct page, by assistant and week</h3><table class="t share"><thead><tr><th></th>' + weeks.map(function (w) { return '<th class="c">' + esc(w) + "</th>"; }).join("") + "</tr></thead><tbody>" +
-      ENG.map(function (e) {
-        return "<tr><td><b>" + esc(D.engines[e].name) + "</b></td>" + weeks.map(function (w, i) {
-          var v = V.share[w][e], up = i > 0 && v > V.share[weeks[i - 1]][e];
-          return '<td class="c"><span class="cell" style="--f:' + (v / n).toFixed(2) + '">' + v + "/" + n + "</span>" + (up ? '<em class="up">+' + (v - V.share[weeks[i - 1]][e]) + "</em>" : "") + "</td>";
-        }).join("") + "</tr>";
-      }).join("") + '<tr class="sum"><td>All assistants</td>' + weeks.map(function (w) { return '<td class="c"><b>' + Math.round(100 * tot(w) / all) + "%</b></td>"; }).join("") + "</tr></tbody></table>" +
-      '<p class="small muted" style="margin:10px 0 0">Fixes shipped on Thu 3 Dec. Nothing moved on 7 Dec: assistants had not re-read the site. ChatGPT, Perplexity and Claude picked the changes up within a week, Google AI Overviews within two. The comparison page and the expenses page are still tickets, so those two questions stay lost.</p></div>';
-    // health by crawl
-    h += '<div class="card pad"><h3>Every crawl</h3><table class="t"><tbody>' + crawls.map(function (c) {
-      var bad = c.new.length > 0;
-      return '<tr><td class="mono nw">' + c.id + '</td><td class="nw">' + esc(c.at) + '<div class="small muted">' + esc(c.reason) + (c.by ? ", " + esc(who(c.by)) : "") + '</div></td><td style="width:42%"><div class="hbar"><i style="width:' + c.health + "%;background:var(--" + (c.health >= 80 ? "cite" : c.health >= 60 ? "ment" : "high") + ')"></i></div></td><td class="mono r"><b>' + c.health + '</b></td><td class="small nw">' +
-        (bad ? '<span class="fail">' + c.new.filter(function (f) { return f.severity === "high"; }).map(function (f) { return esc(f.rule) + " " + esc(f.path); }).join(", ") + "</span>" : c.gone.length ? '<span class="ok">' + c.gone.length + " cleared</span>" : '<span class="muted">no change</span>') + "</td></tr>";
-    }).join("") + "</tbody></table></div></div>";
-    // drift alert story
-    if (al) {
-      var ver = V.versions.filter(function (v) { return v.why.indexOf("plugin") >= 0; })[0];
-      h += '<div class="card pad alert" style="margin-top:16px"><h3>Drift caught before assistants saw it</h3><div class="steps">' + [
-        [ver.at, "A plugin update changed the site", esc(al.change) + ". Nobody on the team touched the page."],
-        [al.raised_at, "The Monday crawl raised the alert", '<span class="sev high">high</span> <span class="mono">' + esc(al.finding.rule) + " " + esc(al.finding.path) + "</span>: " + esc(al.finding.evidence) + ". Sent to " + esc(V.settings.alert_channel === "#tallyworks-seo" ? "#seo-alerts" : V.settings.alert_channel) + " with the answers at risk: " + al.at_risk.map(function (x) { var p = x.split(":"); return esc(D.engines[p[1]].name) + " on “" + esc(qText(p[0])) + "”"; }).join(" and ") + "."],
-        [al.resolved_at, "Owen restored it; a re-crawl closed the alert", "Crawl " + esc(al.resolved_by_crawl) + " no longer saw the noindex. The alert closed itself; nobody had to remember to check."],
-        ["21 Dec", "The answers never dropped", "Claude re-read /security a week later and still cites it. Without the alert, the page would have been out of the answers from about 17 Dec."]
-      ].map(function (s, i) { return '<div class="step"><span class="dot' + (i === 1 ? " red" : i === 3 ? " green" : "") + '"></span><div class="mono small muted">' + esc(s[0]) + "</div><b>" + s[1] + '</b><div class="small">' + s[2] + "</div></div>"; }).join("") + "</div></div>";
     }
-    // shipped + answers that came back
-    var back = [];
-    V.polls.forEach(function (p) { p.changed.forEach(function (c) { if (c.to === "cited") back.push({w: p.week, e: p.engine, q: c.q, from: c.from}); }); });
-    h += '<div class="grid2 wide" style="margin-top:16px"><div class="card pad"><h3>Shipped and verified</h3><table class="t"><thead><tr><th>Fix</th><th>Shipped</th><th class="r">WordPress calls</th><th>Verified</th></tr></thead><tbody>' + V.shipped.map(function (s) {
-      return '<tr><td><a class="mono" href="#fixes/' + s.id + '">' + s.id + '</a><div class="small muted">' + esc(s.title) + '</div></td><td class="nw small">' + esc(s.at.replace("Thu 3 Dec ", "")) + "<div class=\"muted\">" + esc(who(s.by)) + '</div></td><td class="r mono">' + s.calls + '</td><td class="small nw"><span class="ok">' + esc(s.status) + '</span><div class="muted">' + esc(s.verified_by) + ", " + esc(s.resolves.length) + " finding" + (s.resolves.length === 1 ? "" : "s") + " gone</div></td></tr>";
-    }).join("") + "</tbody></table></div>" +
-      '<div class="card pad"><h3>Answers that came back</h3><table class="t"><tbody>' + back.map(function (b) {
-        return '<tr><td class="mono nw small">' + esc(b.w) + "</td><td><b>" + esc(D.engines[b.e].name) + "</b><div class=\"small\">“" + esc(qText(b.q)) + '”</div></td><td class="small nw"><span class="muted">' + esc(STATUS[b.from] || b.from) + '</span> → <span class="ok">cited</span></td></tr>';
-      }).join("") + '</tbody></table><h3 style="margin-top:14px">Tickets still open</h3>' + Object.keys(V.tickets).map(function (t) { return '<div class="small"><a class="mono" href="#fixes/' + t + '">' + t + "</a> assigned to " + esc(D.people[V.tickets[t]] ? D.people[V.tickets[t]].name : V.tickets[t] === "writer" ? "the content writer" : V.tickets[t]) + "</div>"; }).join("") + "</div></div>";
-    $("#view").innerHTML = h;
+    if (which === "rules") return h + '<table class="t"><thead><tr><th style="width:80px">Severity</th><th>Rule</th><th>Why it matters</th></tr></thead><tbody>' + ["high", "medium", "low"].map(function (s) { return Object.keys(D.rules).filter(function (k) { return D.rules[k].severity === s; }).map(function (k) { return "<tr><td>" + sev(s) + "</td><td><b>" + esc(D.rules[k].title) + "</b></td><td>" + esc(D.rules[k].why) + "</td></tr>"; }).join(""); }).join("") + "</tbody></table>";
+    var E = D.evals;
+    function res(ok) { return ok ? '<span class="good">Pass</span>' : '<span class="fail">Fail</span>'; }
+    function tbl(title, rows) { return "<section><h2>" + title + '</h2><table class="t"><tbody>' + rows.map(function (r) { return "<tr><td>" + r[0] + '</td><td class="num">' + res(r[1]) + "</td></tr>"; }).join("") + "</tbody></table></section>"; }
+    return h + '<div class="cols">' + tbl("Measuring", E.signal.map(function (x) { return [esc(x.case), x.ok]; })) + tbl("Reading answers", E.answers.map(function (x) { return [esc(x.case), x.ok]; })) + tbl("Planted faults", E.recall.map(function (x) { return [esc(D.rules[x.rule].title) + " " + pageLink(x.path), x.found]; })) +
+      '<div class="stack2">' + tbl("Clean pages", E.control.map(function (x) { return [pageLink(x.path), !x.findings.length]; })) + tbl("Bad drafts", E.drafts.map(function (x) { return [esc(x.case), x.ok]; })) + tbl("Guards", E.guards.map(function (x) { return [esc(x.guard), x.held]; })) + "</div></div>";
   }
 
-  function vAdmin() {
-    var V = D.svc, R = V.roles, U = V.users;
-    var refusals = V.audit.filter(function (e) { return e.action === "refused"; }).length;
-    var h = "<h1>Admin</h1><p class=\"lede\">Every crawl, answer poll, WordPress change and alert is a background job with an idempotency key. Failures retry with backoff; a job that can never succeed waits in the error queue for an admin. Every action, and every refusal, is in a hash-chained audit log.</p>";
-    h += '<div class="kpis">' + [[V.counts.done || 0, "jobs done"], [V.notable.length, "recovered after a failure"], [refusals, "refused by role"], [V.integrations.length, "integrations, all mocked here"], [V.verify.ok ? "intact" : "broken", "audit chain"]].map(function (k, i) {
-      return '<div class="card kpi"><b' + (i === 4 ? ' class="' + (V.verify.ok ? "ok" : "fail") + '"' : "") + ">" + esc(k[0]) + "</b><span>" + esc(k[1]) + "</span></div>";
-    }).join("") + "</div>";
-    h += '<div class="grid2"><div class="card pad"><h3>Jobs</h3><table class="t"><thead><tr><th>Kind</th><th class="r">Done</th><th class="r">Retried</th></tr></thead><tbody>' + V.kinds.map(function (k) {
-      return '<tr><td class="mono">' + esc(k.kind) + '</td><td class="r">' + k.done + '</td><td class="r">' + (k.retried || "·") + "</td></tr>";
-    }).join("") + '</tbody></table><h3 style="margin-top:16px">Failures</h3>' + V.notable.map(function (j) {
-      return '<div class="jr"><span class="mono">#' + j.id + " " + esc(j.kind) + " " + esc(j.what) + '</span> <span class="pill">done on attempt ' + j.attempts + '</span><div class="small muted">' + esc(j.at) + ": " + esc(j.error) + ". Retried after 5 minutes" + (j.kind === "fix.ship" ? " with the same idempotency keys, so no WordPress call was made twice." : ".") + "</div></div>";
-    }).join("") + '<h3 style="margin-top:16px">Settings</h3><table class="t"><tbody>' + Object.keys(V.settings).map(function (k) { return '<tr><td class="mono">' + k + '</td><td class="mono">' + esc(V.settings[k]) + "</td></tr>"; }).join("") + "</tbody></table></div>";
-    h += '<div><div class="card pad"><h3>Who may do what</h3><table class="t mx"><thead><tr><th>Permission</th>' + R.roles.map(function (r) { return '<th class="c">' + esc(r) + "</th>"; }).join("") + "</tr></thead><tbody>" + Object.keys(R.actions).map(function (p) {
-      return '<tr><td class="mono">' + esc(p) + "</td>" + R.actions[p].map(function (x) { return '<td class="c">' + (x ? '<span class="ok">●</span>' : '<span class="muted">·</span>') + "</td>"; }).join("") + "</tr>";
-    }).join("") + '</tbody></table><p class="small muted" style="margin:8px 0 0">On top of the roles, each fix names the approvals it needs: the SEO lead on every change, the web lead as well on anything that can de-index the site.</p></div>';
-    h += '<div class="card pad" style="margin-top:16px"><h3>Integrations</h3><table class="t"><tbody>' + V.integrations.map(function (a) {
-      return "<tr><td><b>" + esc(a.name) + '</b></td><td><span class="pill">' + a.mode + '</span></td><td class="r mono">' + a.calls + '</td><td class="small muted mono">' + esc(a.env.join(" ")) + "</td></tr>";
-    }).join("") + "</tbody></table></div></div></div>";
-    h += '<div class="card pad" style="margin-top:16px"><h3>Audit log, newest first</h3><div class="audit">' + V.audit.slice(0, 16).map(function (e) {
-      var d = e.detail || {}, extra = d.why || d.error || d.reason || (d.to !== undefined ? (typeof d.to === "string" ? d.to : JSON.stringify(d.to)) : "") || (d.job ? "job " + d.job : "") || (d.calls ? d.calls + " WordPress calls" : "") || (d.crawl ? "by " + d.crawl : "");
-      return '<div class="arow"><span class="mono muted">' + esc(e.at) + '</span><span class="act' + (e.action === "refused" ? " fail" : "") + '">' + esc(e.action) + "</span><span>" + esc(U[e.actor] ? U[e.actor].name : e.actor) + (e.target ? ' <span class="muted">' + esc(e.target) + "</span>" : "") + (extra ? '<div class="small muted">' + esc(String(extra).slice(0, 110)) + "</div>" : "") + '</span><span class="mono muted">' + esc(e.hash) + "</span></div>";
-    }).join("") + "</div></div>";
-    h += '<div class="card pad" style="margin-top:16px"><h3>Structured logs</h3><pre class="mono logs">' + V.logs.slice(-14).map(function (l) { return esc(JSON.stringify(l)); }).join("\n") + "</pre></div>";
-    $("#view").innerHTML = h;
-  }
-
-  /* ---------- router ---------- */
+  /* ---------- routing ---------- */
+  var OLD = {causes: "issues", monitor: "crawls", admin: "jobs"};
   function route() {
-    var h = decodeURIComponent(location.hash.slice(1)) || "answers", focus = null;
-    if (h.indexOf("page/") === 0) { S.view = "site"; S.page = h.slice(4); }
-    else if (h.indexOf("answers/") === 0) { S.view = "answers"; S.sel = h.slice(8).replace("/", "|"); }
-    else if (h.indexOf("fixes/") === 0) { S.view = "fixes"; focus = h.slice(6); S.filter = "all"; }
-    else S.view = h;
-    document.querySelectorAll("#rail a").forEach(function (a) { a.classList.toggle("on", a.dataset.v === S.view); });
-    top();
-    ({answers: vAnswers, site: vSite, causes: vCauses, fixes: function () { vFixes(focus); }, files: vFiles, rules: vRules, evals: vEvals, monitor: vMonitor, admin: vAdmin}[S.view] || vAnswers)();
-    if (!focus) window.scrollTo(0, 0);
+    var h = location.hash.slice(1) || "answers", i = h.indexOf("/"), v = i < 0 ? h : h.slice(0, i), arg = i < 0 ? "" : h.slice(i + 1);
+    if (OLD[v]) { v = OLD[v]; history.replaceState(null, "", "#" + v); }
+    if (v === "page") return {nav: "site", html: function () { return vSite("/" + arg); }};
+    var R = {answers: ["answers", vAnswers], sources: ["answers", vSources], facts: ["facts", vFacts], site: ["site", vSite], issues: ["site", vIssues], files: ["site", vFiles], crawls: ["site", vCrawls], fixes: ["fixes", vFixes], experiments: ["experiments", vExperiments]};
+    if (R[v]) return {nav: R[v][0], html: function () { return R[v][1](arg); }};
+    if (SET_TABS.some(function (t) { return t[0] === v; })) return {nav: "settings", html: function () { return vSettings(v); }};
+    return {nav: "", html: function () { return head("Not found") + '<p class="empty">No such page. <a href="#answers">Answers</a></p>'; }};
   }
-  function rerender() { var y = window.scrollY; route(); window.scrollTo(0, y); }
-
-  document.addEventListener("click", function (e) {
-    var t = e.target.closest("[data-cell],[data-as],[data-approve],[data-ship],[data-reject],[data-filter],[data-sev],[data-bulk]");
-    if (!t) return;
-    var d = t.dataset;
-    if (d.cell) { S.sel = d.cell; history.replaceState(null, "", "#answers/" + d.cell.replace("|", "/")); return rerender(); }
-    if (d.as) { S.as = d.as; toast("Viewing as " + D.people[d.as].name + ", " + D.people[d.as].title); return rerender(); }
-    if (d.approve) { approve(d.approve); return rerender(); }
-    if (d.ship) { ship(d.ship); return rerender(); }
-    if (d.reject) {
-      var reason = (document.querySelector('[data-reason="' + d.reject + '"]').value || "").trim();
-      if (reason.split(/\s+/).length < 3) return toast("Say why in a few words, so the team knows.");
-      S.st[d.reject].rejected = {by: S.as, reason: reason};
-      S.log.push(me().name + " rejected " + d.reject + ": " + reason);
-      return rerender();
-    }
-    if (d.filter) { S.filter = d.filter; return rerender(); }
-    if (d.sev) { S.sev = d.sev; return rerender(); }
-    if (d.bulk === "approve") { var n = 0; D.fixes.forEach(function (f) { var before = S.st[f.id].approved[me().role]; approve(f.id, true); if (!before && S.st[f.id].approved[me().role]) n++; }); toast(n ? "Approved " + n + " as " + me().title + "." : "Nothing left for you to approve."); return rerender(); }
-    if (d.bulk === "ship") { var m = 0; D.fixes.forEach(function (f) { if (ready(f)) { ship(f.id, true); m++; } }); toast(m ? "Shipped " + m + " fixes." : "Nothing is ready: each fix needs its approvals first."); return rerender(); }
+  function render() {
+    var a = document.activeElement, f = a && a.getAttribute && a.getAttribute("data-f"), inRail = rail.contains(a) ? a.getAttribute("data-do") || a.getAttribute("data-on") : null, r = route(), ru = view.querySelector(".ruler"), x = ru ? ru.scrollLeft : 1e6;
+    try { view.innerHTML = r.html(); } catch (e) { console.error(e); view.innerHTML = head("Something went wrong") + "<p>The saved demo state could not be read.</p><p style=\"margin-top:12px\">" + btn("Reset the demo", "reset") + "</p>"; }
+    drawRail(r.nav);
+    ru = view.querySelector(".ruler");
+    if (ru) ru.scrollLeft = x;
+    var back = f ? Array.prototype.filter.call(view.querySelectorAll("[data-f]"), function (n) { return n.getAttribute("data-f") === f; })[0] : inRail ? rail.querySelector('[data-do="' + inRail + '"],[data-on="' + inRail + '"]') : null;
+    if (back) back.focus({preventScroll: true});
+  }
+  function narrow() { return window.innerWidth <= 1180; }
+  function go(to) { if (location.hash === "#" + to) render(); else location.hash = to; }
+  var shown = "";
+  window.addEventListener("hashchange", function () {
+    var top = location.hash.split("/")[0], same = top === shown;
+    shown = top;
+    render();
+    if (!same) { window.scrollTo(0, 0); if (document.activeElement === document.body) view.focus({preventScroll: true}); }
+    var p = view.querySelector(".split.show>.panel");
+    if (p && narrow()) { p.scrollTop = 0; p.focus({preventScroll: true}); }
+    else if (top === "#page" && window.innerWidth <= 760) window.scrollTo(0, 0);
   });
+  window.addEventListener("resize", function () { clearTimeout(render.t); render.t = setTimeout(function () { if (location.hash.indexOf("#experiments") === 0) render(); }, 150); });
+
+  /* ---------- actions ---------- */
+  function csv() {
+    var w = range().to;
+    function cell(v) { v = String(v); if (/^\s*[=+\-@]/.test(v) || /^[\t\r\n]/.test(v)) v = "'" + v; return '"' + v.replace(/"/g, '""') + '"'; }
+    var rows = [["question", "assistant", "runs", "cited", "wrong", "named", "not mentioned", "most frequent answer", "sources"]];
+    CELLS.forEach(function (c) { var d = W.read(c, w), a = d.answers[0]; rows.push([Q[G.q[c]].text, eng(G.e[c]), d.n, d.cited, d.wrong, d.mentioned, d.absent, a.entry.text, a.entry.citations.join(" ")]); });
+    var link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([rows.map(function (r) { return r.map(cell).join(","); }).join("\r\n") + "\r\n"], {type: "text/csv"}));
+    link.download = "answers-" + w.iso + ".csv";
+    link.click();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 1000);
+  }
+  function reread(f) {
+    var lag = {};
+    CELLS.forEach(function (c) { if (G.relevant(c, f.clears).length) lag[D.panel.lag[G.e[c]]] = 1; });
+    var days = Object.keys(lag).map(Number).sort(function (a, b) { return a - b; });
+    return days.length ? " Assistants re-read in " + (days.length > 1 ? days[0] + " to " + days[days.length - 1] : days[0]) + " days." : "";
+  }
+  var DO = {
+    go: function (a) { go(a); },
+    cell: function (c) { go("answers/" + c.replace("|", "/")); },
+    undo: function () { if (W.back()) { render(); toast("Undone."); } },
+    reset: function () { W.reset(); render(); toast("Demo data reset."); },
+    csv: csv,
+    week: function (iso) {
+      var r = range(), i = W.index(iso), S = W.S();
+      if (i === r.b || i === r.a) { if (i === r.b && i > 1) { S.until = W.weeks()[i - 1].iso; if (r.a >= i - 1) S.since = W.weeks()[i - 2].iso; } }
+      else if (i < r.b) S.since = iso; else S.until = iso;
+      render();
+    },
+    next: function () { var r; W.change(function () { r = W.next(); }); render(); toast(W.label(r.iso, true) + (r.events.length ? ": " + r.events.join(", ") + "." : ": site crawled, assistants asked."), true); },
+    approve: function (id) { act("Approved.", function () { W.approve(id); }); },
+    approvemany: function (ids) { ids = ids.split(","); act(plural(ids.length, "fix", "fixes") + " approved.", function () { ids.forEach(W.approve); }); },
+    ship: function (id) { act("Shipped." + reread(W.FX[id]), function () { W.ship(id); }); },
+    shipmany: function (ids) { ids = ids.split(","); act(plural(ids.length, "fix", "fixes") + " shipped.", function () { ids.forEach(W.ship); }); },
+    reopen: function (id) { act("Reopened. It needs approval again.", function () { W.S().fix[id].rejected = null; W.S().fix[id].approved_by = {}; W.note("reopened", id); }); },
+    correct: function (url) { act("Correction sent.", function () { var S = W.S(), v = {}; Object.keys(S.facts).forEach(function (k) { v[k] = S.facts[k]; }); S.corr[url] = {status: "sent", at: W.label(W.isoOf(S.now)), by: S.as, values: v}; W.note("correction sent", bare(url)); }); },
+    confirm: function (id) { act(REG[id].label + " is now " + show(id, W.S().proposed[id].value) + ".", function () { var S = W.S(); W.note("fact changed", id, show(id, S.facts[id]) + " to " + show(id, S.proposed[id].value)); S.facts[id] = S.proposed[id].value; delete S.proposed[id]; }); },
+    withdraw: function (id) { act("Withdrawn.", function () { delete W.S().proposed[id]; W.note("fact withdrawn", id); }); },
+    start: function (id) { var x; W.change(function () { x = W.start([id]); }); go("experiments/" + x.id); toast("Shipped. " + x.id + " decides " + W.label(W.isoOf(x.decide)) + ".", true); },
+    stop: function (id) { act(id + " stopped.", function () { var S = W.S(); S.exps.filter(function (x) { return x.id === id; })[0].ended = W.tick(); W.note("stopped", id); }); }
+  };
+  document.addEventListener("click", function (e) {
+    var t = e.target.closest("[data-do]");
+    if (!t) { var s = e.target.closest("button[aria-disabled=true]"); if (s) { e.preventDefault(); toast(s.title + "."); } return; }
+    if (t.getAttribute("aria-disabled") === "true") return toast(t.title.replace(/\.?$/, "."));
+    var d = t.getAttribute("data-do"), i = d.indexOf(":");
+    DO[i < 0 ? d : d.slice(0, i)](i < 0 ? "" : d.slice(i + 1));
+  });
+  var ON = {
+    as: function (v) { W.S().as = v; W.change(function () {}); W.S().as = v; render(); },
+    real: function (v, el) { UI.real = el.checked; render(); }, sev: function (v) { UI.sev = v; render(); }, kind: function (v) { UI.kind = v; render(); },
+    expfix: function (v) { go("experiments/new/" + v); },
+    assign: function (v, el, id) { act(v ? "Assigned to " + v + "." : "Unassigned.", function () { W.S().fix[id].assignee = v || null; W.note(v ? "assigned" : "unassigned", id, v); }); }
+  };
   document.addEventListener("change", function (e) {
-    var a = e.target.dataset && e.target.dataset.assign;
-    if (a && e.target.value) { S.st[a].assignee = e.target.value; S.log.push(me().name + " assigned " + a + " to " + e.target.value); toast("Assigned to " + e.target.value + "."); rerender(); }
+    var on = e.target.getAttribute("data-on");
+    if (on) { on = on.split(":"); ON[on[0]](e.target.value, e.target, on[1]); }
+    if (e.target.id === "hours") { W.change(function () {}); }
+  });
+  document.addEventListener("input", function (e) {
+    if (e.target.id !== "hours") return;
+    W.S().hours = +e.target.value;
+    var o = planOut();
+    document.getElementById("hoursnow").textContent = e.target.value;
+    document.getElementById("plansum").innerHTML = o.sum; document.getElementById("plango").innerHTML = o.go; document.getElementById("plantrack").innerHTML = o.track;
+  });
+  document.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var d = (e.target.getAttribute("data-form") || "").split(":"), S = W.S();
+    if (d[0] === "propose") {
+      if (!may("fact")) return toast("Only the SEO lead and the client change facts.");
+      var f = REG[d[1]], raw = document.getElementById("newval").value, v = f.type === "choice" ? raw : Number(raw), max = {money: 100000, days: 365, year: 2100}[f.type];
+      if (f.type !== "choice" && (raw === "" || v % 1 || v < (f.type === "year" ? 1900 : 1) || v > max)) return toast("Enter a whole number" + (f.type === "year" ? " from 1900 to 2100." : " from 1 to " + num(max) + "."));
+      if (v === S.facts[d[1]]) return toast("That is the current value.");
+      act("Proposed. Someone else confirms it.", function () { W.S().proposed[d[1]] = {value: v, by: S.as}; W.note("fact proposed", d[1], show(d[1], v)); });
+    } else if (d[0] === "reject") {
+      var why = document.getElementById("reason").value.trim();
+      if (why.split(/\s+/).length < 3) return toast("Say why in a few words.");
+      act("Rejected.", function () { W.S().fix[d[1]].rejected = {by: S.as, reason: why}; W.note("rejected", d[1], why); });
+    } else if (d[0] === "settings") {
+      if (!may("settings")) return;
+      var runs = +document.getElementById("runs").value, asks = {}, ok = runs % 1 === 0 && runs >= 5 && runs <= 50;
+      Array.prototype.forEach.call(view.querySelectorAll("[data-ask]"), function (i) { var n = i.value === "" ? NaN : +i.value; asks[i.getAttribute("data-ask")] = n; if (!(n >= 0 && n <= 1000000 && n % 1 === 0)) ok = false; });
+      if (!ok) return toast("Runs go from 5 to 50, and demand from 0 to 1,000,000.");
+      act("Saved.", function () { W.S().runs = runs; W.S().asks = asks; W.note("settings changed", "sampling"); });
+    }
   });
   document.addEventListener("keydown", function (e) {
-    if (S.view !== "answers" || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-    var p = S.sel.split("|"), qi = D.questions.findIndex(function (q) { return q.id === p[0]; }), ei = ENG.indexOf(p[1]);
-    var mv = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]}[e.key];
-    if (!mv) return;
+    var t = e.target;
+    if (e.key === "Escape" && narrow() && view.querySelector(".split.show")) return go(location.hash.slice(1).split("/")[0]);
+    var c = t.getAttribute && t.classList.contains("cell") && t.getAttribute("data-f"), mv = {ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1]}[e.key];
+    if (!c || !mv) return;
     e.preventDefault();
-    qi = Math.max(0, Math.min(D.questions.length - 1, qi + mv[0])); ei = Math.max(0, Math.min(ENG.length - 1, ei + mv[1]));
-    S.sel = D.questions[qi].id + "|" + ENG[ei];
-    history.replaceState(null, "", "#answers/" + S.sel.replace("|", "/"));
-    rerender();
+    var qi = D.questions.map(function (q) { return q.id; }).indexOf(G.q[c]) + mv[0], ei = ENG.indexOf(G.e[c]) + mv[1];
+    if (qi < 0 || ei < 0 || qi >= D.questions.length || ei >= ENG.length) return;
+    var next = D.questions[qi].id + "|" + ENG[ei];
+    if (narrow()) return view.querySelector('[data-f="' + next + '"]').focus();
+    history.replaceState(null, "", link(next));
+    render();
+    view.querySelector('[data-f="' + next + '"]').focus();
   });
 
-  // ?as=owen opens the demo as another person; ?ship=all pre-ships every approved fix (used for screenshots)
+  // ?as=dana opens as another person; ?approve=all and ?ship=all start from there. None of it is saved.
   var qs = new URLSearchParams(location.search);
-  if (qs.get("ship") === "all" || qs.get("ship") === "half") {
-    var only = qs.get("ship") === "half" ? ["F-robots", "F-noindex", "F-retire-pricing-2023", "F-canonical-blog-late-payment-reminders", "F-schema-faq", "F-tag-template"] : null;
-    ["maya", "owen"].forEach(function (who) { S.as = who; D.fixes.forEach(function (f) { if (!only || only.indexOf(f.id) >= 0) approve(f.id, true); }); });
-    D.fixes.forEach(function (f) { if (ready(f)) ship(f.id, true); });
+  if (qs.get("as") || qs.get("approve") || qs.get("ship")) {
+    W.reset(true);
+    if (qs.get("approve") || qs.get("ship")) ["maya", "owen"].forEach(function (p) { W.S().as = p; D.fixes.filter(canApprove).forEach(function (f) { W.approve(f.id); }); });
+    if (qs.get("ship")) D.fixes.filter(function (f) { return stateOf(f).k === "ready"; }).forEach(function (f) { W.ship(f.id); });
+    W.S().as = D.people[qs.get("as")] ? qs.get("as") : "maya";
   }
-  if (qs.get("approve") === "some") { S.as = "maya"; ["F-robots", "F-schema-faq", "F-tag-template", "F-noindex"].forEach(function (id) { approve(id, true); }); }
-  S.as = D.people[qs.get("as")] ? qs.get("as") : "maya";
-  window.addEventListener("hashchange", route);
-  route();
+  shown = (location.hash || "#answers").split("/")[0];
+  render();
 })();

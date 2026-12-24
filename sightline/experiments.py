@@ -7,7 +7,6 @@ before-and-after proves little; the difference between the two groups' changes d
   tested change and nothing else. An answer without such weeks is left out, with the reason.
 - The decision date is fixed when the experiment starts, so nobody stops it on a lucky week."""
 from . import panel as P, stats
-from .answers import ENGINES
 
 MAX_BEFORE = 4  # weeks
 AFTER = 2  # weeks an assistant must be measured after it has read the change

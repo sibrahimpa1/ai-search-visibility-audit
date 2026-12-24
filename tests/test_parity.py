@@ -1,5 +1,8 @@
+import base64
+import hashlib
 import json
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -8,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from sightline import audit, checks, panel as P, plan as PL, sitebuild, sources as SRC, stats
-from sightline.story import story
+from sightline.story import at, story
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -104,3 +107,53 @@ def test_the_browser_engine_is_the_python_engine():
         _close({k: v for k, v in g.items() if k not in ("cells", "excluded")}, {k: v for k, v in want.items() if k not in ("cells", "excluded")})
         assert [(c["cell"], c["before"], c["after"]) for c in g["cells"]] == [(cell((c["q"], c["engine"])), c["before"], c["after"]) for c in want["cells"]]
         assert [(c["cell"], c["why"]) for c in g["excluded"]] == [(cell((c["q"], c["engine"])), c["why"]) for c in want["excluded"]]
+
+
+CARRY_ON = """
+const fs = require("fs"), dir = process.argv[2] + "/web/";
+global.window = {SIGHT: JSON.parse(fs.readFileSync(process.argv[3], "utf8"))}; global.localStorage = {getItem: () => null, setItem: () => {}};
+const src = ["score.js", "engine.js", "state.js"].map(f => fs.readFileSync(dir + f, "utf8")).join("\\n");
+const W = new Function(src + "\\nreturn WORK;")();
+for (const [who, id] of [["maya", "F-title-invoice-template"], ["owen", "F-retire-pricing-2023"]]) { W.S().as = who; W.approve(id); W.ship(id); }
+W.next(); W.next(); W.next();
+process.stdout.write(JSON.stringify(W.weeks().slice(-3).map(w => ({iso: w.iso, cells: w.cells}))));
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js not installed")
+def test_the_page_carries_on_as_the_service_would():
+    """Ship two fixes and let three Mondays pass, in the service and in the page: the answers are the same."""
+    svc = story()
+    clock = [svc.s.clock()]
+    svc.s.clock = lambda: clock[0]
+    for who, fid in (("maya", "F-title-invoice-template"), ("owen", "F-retire-pricing-2023")):
+        svc.approve(who, fid)
+        svc.ship(who, fid)
+    for week in (1, 2, 3):
+        monday = at(12, 21, 0) + week * 7 * 86400
+        for t in (monday + 6 * 3600, monday + 12 * 3600):
+            while clock[0] < t:
+                svc.jobs.run_due()
+                clock[0] = min(t, clock[0] + 600)
+            svc.jobs.run_due()
+            svc.run_crawl(None) if t == monday + 6 * 3600 else svc.poll_answers(None)
+        for _ in range(10):
+            clock[0] += 60
+            svc.jobs.run_due()
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(sitebuild.payload(), f)
+    got = json.loads(subprocess.run(["node", "-e", CARRY_ON, "x", str(ROOT), f.name], capture_output=True, text=True, check=True).stdout)
+    want = sitebuild.week_rows(svc)[-3:]
+    assert [w["iso"] for w in got] == ["2026-12-28", "2027-01-04", "2027-01-11"]
+    assert [(w["iso"], w["cells"]) for w in got] == [(w["iso"], w["cells"]) for w in want]
+
+
+def test_only_the_scripts_of_the_page_may_run():
+    page = (ROOT / "site" / "index.html").read_text()
+    policy = re.search(r'Content-Security-Policy" content="([^"]+)"', page).group(1)
+    scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+    assert len(scripts) == 5 and page.count("<script") == 5
+    for x in scripts:
+        assert "'sha256-" + base64.b64encode(hashlib.sha256(x.encode()).digest()).decode() + "'" in policy
+    assert "default-src 'none'" in policy and "unsafe" not in policy.split("script-src")[1].split(";")[0]
+    assert not re.search(r"\son[a-z]+=\"", page.split("<body>")[1])

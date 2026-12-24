@@ -239,6 +239,19 @@ def test_the_budget_is_checked(month):
             month.plan(bad)
 
 
+def test_demand_steers_the_plan():
+    svc = story()
+    asks = dict(svc.s.setting("demand"))
+    first = svc.plan(0.5)["steps"][0]["fixes"]
+    with pytest.raises(Forbidden):
+        svc.update_setting("maya", "demand", asks)
+    for bad in ({}, dict(asks, q1=-1), dict(asks, q1=1.5), dict(asks, zz=1)):
+        with pytest.raises(ValueError):
+            svc.update_setting("iris", "demand", bad)
+    svc.update_setting("iris", "demand", dict(asks, q5=0))
+    assert svc.plan(0.5)["steps"][0]["fixes"] != first
+
+
 # ------------------------------------------------------------------ facts and sources
 def test_facts_are_read_wherever_they_are_stated(month):
     team = next(f for f in month.facts_report() if f["id"] == "price_team")

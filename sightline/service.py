@@ -47,7 +47,7 @@ PERMISSIONS = {
     "read": ["SEO lead", "Web lead", "Client", "Admin"], "ops.read": ["SEO lead", "Web lead", "Admin"],
     "experiment.run": ["SEO lead", "Web lead"], "fact.change": ["SEO lead", "Client"], "correction.send": ["SEO lead"],
 }
-DEFAULT_SETTINGS = {"crawl_weekday": "Mon", "crawl_hour": 6, "poll_hour": 12, "verify_after_min": 60, "runs": P.RUNS,
+DEFAULT_SETTINGS = {"crawl_weekday": "Mon", "crawl_hour": 6, "poll_hour": 12, "verify_after_min": 60, "runs": P.RUNS, "demand": {q["id"]: q["asks"] for q in A.QUESTIONS},
                     "alert_channel": "#seo-alerts", "alert_rules": ["noindex", "blocked_ai_crawler", "redirect_chain", "broken_link", "js_only"]}
 ENGINE_ADAPTER = {"chatgpt": "ChatGPT search", "perplexity": "Perplexity", "google_aio": "Google AI Overviews", "claude": "Claude"}
 ENV = {"Site crawler": ["SITE_ORIGIN"], "WordPress": ["WP_BASE_URL", "WP_USER", "WP_APP_PASSWORD"],
@@ -109,7 +109,15 @@ def _rules(v):
         raise ValueError("must be a list of known rules")
 
 
-VALID = {"crawl_weekday": _one_of(WEEKDAYS), "crawl_hour": _whole(0, 23), "poll_hour": _whole(0, 23),
+def _demand(v):
+    """How often buyers ask each question in a month. The planner weighs fixes by it."""
+    if not isinstance(v, dict) or set(v) != {q["id"] for q in A.QUESTIONS}:
+        raise ValueError("needs a number for every question")
+    if any(isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 1000000 for n in v.values()):
+        raise ValueError("must be whole numbers from 0 to 1000000")
+
+
+VALID = {"demand": _demand, "crawl_weekday": _one_of(WEEKDAYS), "crawl_hour": _whole(0, 23), "poll_hour": _whole(0, 23),
          "verify_after_min": _whole(5, 1440), "runs": _whole(5, 50), "alert_channel": _channel, "alert_rules": _rules}
 
 
@@ -466,8 +474,8 @@ class Service:
         here, rates = P.open_at(self.site_log(), self.s.clock()), weeks[-1]["cells"]
         causes = {c: [k for k in self.bases[c] if k in here] for c in P.CELLS}
         settled = {c: (causes[c] or P.relevant(*c, self.bases[c], P.open_at(self.site_log(), weeks[-1]["ts"] - P.LAG[c[1]] * 86400)) & set(self.bases[c])) for c in P.CELLS}
-        r = PL.best(rates, causes, PL.clean_rates(rates, settled), self.open_fixes(), budget, locked=self.locked())
-        return dict(r, now=PL.correct_a_month(rates), locked=sorted(self.locked()))
+        r = PL.best(rates, causes, PL.clean_rates(rates, settled), self.open_fixes(), budget, asks=self.s.setting("demand"), locked=self.locked())
+        return dict(r, now=PL.correct_a_month(rates, self.s.setting("demand")), locked=sorted(self.locked()))
 
     # ---------------------------------------------------------------- experiments
     def experiments(self):

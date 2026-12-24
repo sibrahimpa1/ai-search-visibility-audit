@@ -1,8 +1,7 @@
 """What to fix first. An answer comes back only when every reason it was lost is gone, so fixes pay in
 sets: unblocking a crawler is worth nothing for a page that is also set to noindex. The planner finds
-the set of fixes that wins the most correct answers a month within the hours available, exactly,
-by trying every combination of the sets that unlock an answer."""
-from . import stats
+the set of fixes that wins the most correct answers a month within the hours available, found
+by trying every combination of the sixteen best-paying sets that unlock an answer."""
 from .answers import ENGINES, QUESTIONS
 from .checks import RULES, SEV_WEIGHT
 
@@ -107,4 +106,3 @@ def correct_a_month(rates, asks=None, mix=None):
     return sum(asks[c[0]] * mix[c[1]] * rates[c][0] / rates[c][1] for c in sorted(rates))
 
 
-__all__ = ["best", "clean_rates", "clears", "correct_a_month", "hours", "needs", "stats", "MIX"]
