@@ -1,5 +1,5 @@
 {
-  "_note": "Claude's drafts, recorded from a live run and replayed offline. Code checks each one before it is offered.",
+  "_note": "Sample drafts in the format Claude returns, replayed offline. Code checks each one before it is offered.",
   "desc:/security": "Tallyworks is SOC 2 Type II certified, encrypts data in transit and at rest, and hosts it in the EU.",
   "desc:/blog/tag/*": "Posts about {tag} from the Tallyworks blog: guides on writing invoices, getting paid on time and running a small agency.",
   "alt:/templates/invoice": "Blank invoice template with line items, tax, totals and payment terms",
